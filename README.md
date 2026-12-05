@@ -1,6 +1,6 @@
 # IRON YARD
 
-Real-time multiplayer browser FPS with team lobbies and prediction-backed netcode.
+Real-time multiplayer browser FPS with team lobbies, prediction-backed movement and invite links.
 
 ## Local development
 
