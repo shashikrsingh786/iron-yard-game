@@ -110,7 +110,10 @@ export class GameEngine {
   private netClient: NetworkClient | null = null;
   private cleanupListeners: Array<() => void> = [];
 
-  private renderPixelRatio = Math.min(window.devicePixelRatio, 1.25);
+  private renderPixelRatio = Math.min(
+    window.devicePixelRatio,
+    detectTouchDevice() ? 1.0 : 1.25
+  );
   private frameMsAvg = 16.7;
   private lastQualityCheckAt = 0;
 
@@ -146,8 +149,9 @@ export class GameEngine {
     const sun = new THREE.DirectionalLight(0xfffbeb, 1.6);
     sun.position.set(28, 42, -24);
     sun.castShadow = true;
-    sun.shadow.mapSize.width = 1024;
-    sun.shadow.mapSize.height = 1024;
+    const shadowSize = detectTouchDevice() ? 512 : 1024;
+    sun.shadow.mapSize.width = shadowSize;
+    sun.shadow.mapSize.height = shadowSize;
     sun.shadow.camera.near = 5;
     sun.shadow.camera.far = 120;
     const d = 44;
@@ -208,6 +212,8 @@ export class GameEngine {
     const onPointerDown = () => this.audio.unlock();
 
     window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    document.addEventListener('fullscreenchange', onResize);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('touchstart', onFirstTouch, { passive: true });
@@ -224,6 +230,8 @@ export class GameEngine {
 
     this.cleanupListeners.push(
       () => window.removeEventListener('resize', onResize),
+      () => window.removeEventListener('orientationchange', onResize),
+      () => document.removeEventListener('fullscreenchange', onResize),
       () => window.removeEventListener('keydown', onKeyDown),
       () => window.removeEventListener('keyup', onKeyUp),
       () => window.removeEventListener('touchstart', onFirstTouch),
@@ -251,6 +259,46 @@ export class GameEngine {
 
   public setTouchInputState(state: TouchInputState): void {
     this.touchInput = state;
+  }
+
+  public toggleFullscreen(): void {
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    this.enterImmersiveMode();
+  }
+
+  /** Best-effort immersive fullscreen + landscape lock (Android Chrome).
+   *  Silently no-ops where unsupported (e.g. iPhone Safari). */
+  public enterImmersiveMode(): void {
+    if (!this.touchMode) return;
+    const root = document.documentElement as HTMLElement & {
+      requestFullscreen?: (options?: unknown) => Promise<void>;
+    };
+    const lockLandscape = () => {
+      try {
+        const orientation = screen.orientation as ScreenOrientation & {
+          lock?: (value: string) => Promise<void>;
+        };
+        void orientation.lock?.('landscape')?.catch(() => {});
+      } catch {}
+    };
+    if (!document.fullscreenElement && root.requestFullscreen) {
+      try {
+        Promise.resolve(root.requestFullscreen({ navigationUI: 'hide' }))
+          .then(lockLandscape)
+          .catch(() => {
+            try {
+              Promise.resolve(root.requestFullscreen?.())
+                .then(lockLandscape)
+                .catch(() => {});
+            } catch {}
+          });
+      } catch {}
+    } else {
+      lockLandscape();
+    }
   }
 
   public applyTouchLook(dx: number, dy: number): void {
@@ -299,6 +347,7 @@ export class GameEngine {
   }
 
   public async startPractice(name: string): Promise<void> {
+    this.enterImmersiveMode();
     this.clearEntities();
     this.localPlayerId = 'local';
     this.localAlive = true;
@@ -352,6 +401,7 @@ export class GameEngine {
       this.entities.set(p.id, ent);
     }
     this.mode = 'online';
+    this.enterImmersiveMode();
 
     this.predictorReady = false;
     const token = ++this.predictorToken;
@@ -601,7 +651,10 @@ export class GameEngine {
     if (now - this.lastQualityCheckAt < 2000) return;
     this.lastQualityCheckAt = now;
 
-    const maxRatio = Math.min(window.devicePixelRatio, 1.25);
+    const maxRatio = Math.min(
+      window.devicePixelRatio,
+      this.touchMode ? 1.15 : 1.25
+    );
     let next = this.renderPixelRatio;
     if (this.frameMsAvg > 19.5 && next > 0.75) {
       next = Math.max(0.75, next - 0.15);

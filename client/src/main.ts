@@ -176,7 +176,8 @@ ui = new UIManager(
     onTouchFireEnd: () => engine.triggerTouchFireEnd(),
     onTouchReload: () => engine.queueReload(),
     onTouchSwapWeapon: () => engine.swapWeapon(),
-    onTouchSpectate: (dir) => engine.cycleSpectator(dir)
+    onTouchSpectate: (dir) => engine.cycleSpectator(dir),
+    onToggleFullscreen: () => engine.toggleFullscreen()
   },
   {
     playerName: initialPlayerName,

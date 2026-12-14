@@ -44,6 +44,7 @@ export interface UIActions {
   onTouchReload?: () => void;
   onTouchSwapWeapon?: () => void;
   onTouchSpectate?: (dir: number) => void;
+  onToggleFullscreen?: () => void;
 }
 
 interface KillFeedItem {
@@ -94,7 +95,8 @@ export class UIManager {
       onReload: () => this.actions.onTouchReload?.(),
       onSwapWeapon: () => this.actions.onTouchSwapWeapon?.(),
       onPause: () => this.togglePause(),
-      onSpectate: (dir) => this.actions.onTouchSpectate?.(dir)
+      onSpectate: (dir) => this.actions.onTouchSpectate?.(dir),
+      onToggleFullscreen: () => this.actions.onToggleFullscreen?.()
     });
     this.render();
   }
