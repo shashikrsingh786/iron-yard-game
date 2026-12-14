@@ -14,15 +14,24 @@ export class FPSCameraController {
     this.camera.rotation.order = 'YXZ';
   }
 
-  public attachPointerLock(canvas: HTMLElement, isPlaying: () => boolean): () => void {
+  public applyLookDelta(dx: number, dy: number, baseSens = 0.0021): void {
+    const sens = baseSens * this.sensitivity;
+    this.yaw -= dx * sens;
+    this.pitch = THREE.MathUtils.clamp(this.pitch - dy * sens, -1.42, 1.42);
+  }
+
+  public attachPointerLock(
+    canvas: HTMLElement,
+    isPlaying: () => boolean,
+    isTouchMode: () => boolean = () => false
+  ): () => void {
     const onMouseMove = (e: MouseEvent) => {
-      if (document.pointerLockElement !== canvas || !isPlaying()) return;
-      const sens = 0.0021 * this.sensitivity;
-      this.yaw -= e.movementX * sens;
-      this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * sens, -1.42, 1.42);
+      if (isTouchMode() || document.pointerLockElement !== canvas || !isPlaying()) return;
+      this.applyLookDelta(e.movementX, e.movementY);
     };
 
     const onClick = () => {
+      if (isTouchMode()) return;
       if (isPlaying() && document.pointerLockElement !== canvas) {
         try {
           const maybePromise = canvas.requestPointerLock() as unknown as Promise<void> | undefined;

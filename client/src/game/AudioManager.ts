@@ -5,6 +5,10 @@ export class AudioManager {
   public muted = false;
   public volume = 0.55;
 
+  public unlock(): void {
+    this.ensureContext();
+  }
+
   private ensureContext(): AudioContext | null {
     if (this.muted) return null;
     if (!this.ctx && typeof window !== 'undefined') {

@@ -14,13 +14,16 @@ import {
   type TeamScores,
   type WeaponId
 } from '@wobble/shared';
+import { detectTouchDevice } from '../game/device.js';
 import { buildInviteLink, copyTextToClipboard, extractRoomCode } from './invite.js';
+import { TouchControls } from './TouchControls.js';
 
 export type ScreenName = 'menu' | 'settings' | 'lobby' | 'hud' | 'intermission' | 'match_end';
 
 export interface UIInitOptions {
   playerName?: string;
   inviteCode?: string | null;
+  touchMode?: boolean;
 }
 
 export interface UIActions {
@@ -35,6 +38,12 @@ export interface UIActions {
   onRematch: () => void;
   onSettingsChanged: (sens: number, volume: number, muted: boolean) => void;
   onExitMatch: () => void;
+  onTouchLook?: (dx: number, dy: number) => void;
+  onTouchFireStart?: () => void;
+  onTouchFireEnd?: () => void;
+  onTouchReload?: () => void;
+  onTouchSwapWeapon?: () => void;
+  onTouchSpectate?: (dir: number) => void;
 }
 
 interface KillFeedItem {
@@ -58,6 +67,8 @@ export class UIManager {
   public volume = 0.55;
   public muted = false;
   public inviteCode: string | null = null;
+  public touchMode = false;
+  public readonly touchControls: TouchControls;
 
   private joinDraft = '';
   private killFeed: KillFeedItem[] = [];
@@ -74,7 +85,29 @@ export class UIManager {
     this.root = rootEl;
     if (options.playerName) this.playerName = options.playerName;
     this.inviteCode = options.inviteCode ? extractRoomCode(options.inviteCode) : null;
+    this.touchMode = options.touchMode ?? detectTouchDevice();
+    document.body.classList.toggle('touch-mode', this.touchMode);
+    this.touchControls = new TouchControls({
+      onLookDelta: (dx, dy) => this.actions.onTouchLook?.(dx, dy),
+      onFireStart: () => this.actions.onTouchFireStart?.(),
+      onFireEnd: () => this.actions.onTouchFireEnd?.(),
+      onReload: () => this.actions.onTouchReload?.(),
+      onSwapWeapon: () => this.actions.onTouchSwapWeapon?.(),
+      onPause: () => this.togglePause(),
+      onSpectate: (dir) => this.actions.onTouchSpectate?.(dir)
+    });
     this.render();
+  }
+
+  public setTouchMode(isTouch: boolean): void {
+    if (this.touchMode === isTouch) return;
+    this.touchMode = isTouch;
+    document.body.classList.toggle('touch-mode', isTouch);
+    if (this.screen === 'hud') {
+      this.touchControls.setVisible(this.touchMode && !this.paused);
+    } else if (this.screen === 'settings') {
+      this.render();
+    }
   }
 
   private getTeamName(team: TeamId, cfg?: MatchConfig): string {
@@ -225,8 +258,13 @@ export class UIManager {
     alive: boolean;
     respawnRemainingSec: number;
     spectatingName: string | null;
+    touchMode?: boolean;
   }): void {
     if (this.screen !== 'hud') return;
+    if (typeof data.touchMode === 'boolean' && data.touchMode !== this.touchMode) {
+      this.setTouchMode(data.touchMode);
+    }
+    this.touchControls.setAlive(data.alive);
 
     const sAlpha = this.root.querySelector('#hud-score-alpha');
     const sBravo = this.root.querySelector('#hud-score-bravo');
@@ -271,7 +309,7 @@ export class UIManager {
           <div class="respawn-timer tabular">${secText}</div>
           <div class="respawn-sub">${
             data.spectatingName
-              ? `Watching ${this.escapeAttr(data.spectatingName)} · Q/E to switch`
+              ? `Watching ${this.escapeAttr(data.spectatingName)} · ${this.touchMode ? 'Tap Prev/Next to switch' : 'Q/E to switch'}`
               : 'Hang tight — you will be back in the fight'
           }</div>
         `;
@@ -284,7 +322,8 @@ export class UIManager {
       }
     }
     if (lockEl) {
-      lockEl.style.display = data.alive && !document.pointerLockElement ? 'block' : 'none';
+      lockEl.style.display =
+        !this.touchMode && data.alive && !document.pointerLockElement ? 'block' : 'none';
     }
 
     // Expire old kill feed items after 2.5s
@@ -309,6 +348,10 @@ export class UIManager {
   }
 
   public render(): void {
+    if (this.screen !== 'hud') {
+      this.touchControls.unmount();
+    }
+
     if (this.screen === 'hud') {
       this.root.innerHTML = `
         <div class="damage-vignette" id="hud-damage"></div>
@@ -376,6 +419,8 @@ export class UIManager {
       this.root.querySelector('#btn-resume')?.addEventListener('click', () => this.togglePause());
       this.root.querySelector('#btn-pause-settings')?.addEventListener('click', () => this.setScreen('settings'));
       this.root.querySelector('#btn-exit-match')?.addEventListener('click', () => this.actions.onExitMatch());
+      this.touchControls.mount(this.root);
+      this.touchControls.setVisible(this.touchMode && !this.paused);
       return;
     }
 
@@ -466,7 +511,7 @@ export class UIManager {
         <div class="backdrop interactive">
           <div class="shell">
             <h2 class="brand-title" style="font-size:1.6rem;margin-bottom:16px;">Controls & Audio</h2>
-            <label class="label">Mouse Sensitivity: <span class="tabular">${this.sensitivity.toFixed(2)}x</span></label>
+            <label class="label">${this.touchMode ? 'Touch Look Sensitivity' : 'Mouse Sensitivity'}: <span class="tabular">${this.sensitivity.toFixed(2)}x</span></label>
             <input type="range" id="sens-slider" min="25" max="250" value="${Math.round(this.sensitivity * 100)}" style="width:100%;margin-bottom:16px;" />
             <label class="label">Master Volume: <span class="tabular">${Math.round(this.volume * 100)}%</span></label>
             <input type="range" id="vol-slider" min="0" max="100" value="${Math.round(this.volume * 100)}" style="width:100%;margin-bottom:16px;" />
@@ -474,7 +519,11 @@ export class UIManager {
               <button class="btn ${this.muted ? 'btn-primary' : 'btn-secondary'}" id="btn-mute">${this.muted ? 'Unmute Audio' : 'Mute Audio'}</button>
             </div>
             <div style="font-size:0.82rem;color:var(--text-muted);margin-bottom:16px;line-height:1.5;">
-              WASD Move · Shift Sprint · Ctrl Crouch · Space Jump · LMB Fire · RMB Aim · R Reload · 1/2 Swap Weapon
+              ${
+                this.touchMode
+                  ? 'Left Stick Move (Push Edge to Sprint) · Drag Right to Aim · Buttons: Fire, Aim, Jump, Crouch, Reload & Swap'
+                  : 'WASD Move · Shift Sprint · Ctrl Crouch · Space Jump · LMB Fire · RMB Aim · R Reload · 1/2 Swap Weapon'
+              }
             </div>
             <button class="btn btn-primary" id="btn-back" style="width:100%;">Done</button>
           </div>

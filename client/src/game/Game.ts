@@ -20,9 +20,11 @@ import { FPSWeaponViewmodel } from '../player/FPSWeaponViewmodel.js';
 import { PlayerEntity } from '../player/PlayerEntity.js';
 import { AudioManager } from './AudioManager.js';
 import { FPSCameraController } from './Camera.js';
+import { detectTouchDevice, subscribeInputModeChange } from './device.js';
 import { LocalSandbox } from './LocalSandbox.js';
 import { OnlinePredictor } from './OnlinePredictor.js';
 import { WorldEnvironment } from './World.js';
+import type { TouchInputState } from '../ui/TouchControls.js';
 
 export interface GameHudCallbacks {
   onHudUpdate: (data: {
@@ -43,12 +45,14 @@ export interface GameHudCallbacks {
     alive: boolean;
     respawnRemainingSec: number;
     spectatingName: string | null;
+    touchMode: boolean;
   }) => void;
   onHitMarker: (headshot: boolean) => void;
   onTakeDamage: () => void;
   onKillFeed: (event: KillFeedEvent) => void;
   onRoundBanner: (payload: IntermissionPayload) => void;
   onPauseToggle: () => void;
+  onInputModeChange?: (isTouch: boolean) => void;
 }
 
 export class GameEngine {
@@ -71,6 +75,16 @@ export class GameEngine {
   private keys = new Set<string>();
   private mouseFire = false;
   private mouseAds = false;
+  private touchMode = detectTouchDevice();
+  private touchInput: TouchInputState = {
+    moveX: 0,
+    moveZ: 0,
+    sprint: false,
+    jump: false,
+    crouch: false,
+    ads: false,
+    fire: false
+  };
   private weapon: WeaponId = 'rifle';
   private localPlayerId = 'local';
   private localLobbyId = 'lobby-1';
@@ -167,7 +181,7 @@ export class GameEngine {
     };
     const onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
     const onMouseDown = (e: MouseEvent) => {
-      if (this.mode === 'menu') return;
+      if (this.mode === 'menu' || this.touchMode) return;
       if (e.button === 0) {
         this.mouseFire = true;
         if (!WEAPONS[this.weapon].automatic) this.tryShoot();
@@ -175,6 +189,7 @@ export class GameEngine {
       if (e.button === 2) this.mouseAds = true;
     };
     const onMouseUp = (e: MouseEvent) => {
+      if (this.touchMode) return;
       if (e.button === 0) {
         this.mouseFire = false;
         this.shotBurstCount = 0;
@@ -184,24 +199,89 @@ export class GameEngine {
     const onContextMenu = (e: MouseEvent) => {
       if (this.mode !== 'menu') e.preventDefault();
     };
+    const onFirstTouch = () => {
+      this.audio.unlock();
+      if (!this.touchMode) {
+        this.setTouchMode(true);
+      }
+    };
+    const onPointerDown = () => this.audio.unlock();
 
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('touchstart', onFirstTouch, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
     this.canvas.addEventListener('mousedown', onMouseDown);
     window.addEventListener('mouseup', onMouseUp);
     this.canvas.addEventListener('contextmenu', onContextMenu);
-    const detachCam = this.camCtrl.attachPointerLock(this.canvas, () => this.mode !== 'menu' && this.localAlive);
+    const detachCam = this.camCtrl.attachPointerLock(
+      this.canvas,
+      () => this.mode !== 'menu' && this.localAlive,
+      () => this.touchMode
+    );
+    const unsubInputMode = subscribeInputModeChange((isTouch) => this.setTouchMode(isTouch));
 
     this.cleanupListeners.push(
       () => window.removeEventListener('resize', onResize),
       () => window.removeEventListener('keydown', onKeyDown),
       () => window.removeEventListener('keyup', onKeyUp),
+      () => window.removeEventListener('touchstart', onFirstTouch),
+      () => window.removeEventListener('pointerdown', onPointerDown),
       () => this.canvas.removeEventListener('mousedown', onMouseDown),
       () => window.removeEventListener('mouseup', onMouseUp),
       () => this.canvas.removeEventListener('contextmenu', onContextMenu),
-      detachCam
+      detachCam,
+      unsubInputMode
     );
+  }
+
+  private setTouchMode(isTouch: boolean): void {
+    if (this.touchMode === isTouch) return;
+    this.touchMode = isTouch;
+    if (isTouch && document.pointerLockElement === this.canvas) {
+      document.exitPointerLock();
+    }
+    this.hud.onInputModeChange?.(isTouch);
+  }
+
+  public isTouchMode(): boolean {
+    return this.touchMode;
+  }
+
+  public setTouchInputState(state: TouchInputState): void {
+    this.touchInput = state;
+  }
+
+  public applyTouchLook(dx: number, dy: number): void {
+    if (this.mode === 'menu' || !this.localAlive) return;
+    // Slightly higher base sensitivity for touch drag compared to raw mouse movement
+    const adsScale = this.isAdsActive() ? 0.65 : 1.0;
+    this.camCtrl.applyLookDelta(dx, dy, 0.0042 * adsScale);
+  }
+
+  public triggerTouchFireStart(): void {
+    if (this.mode === 'menu') return;
+    this.audio.unlock();
+    if (!WEAPONS[this.weapon].automatic) {
+      this.tryShoot();
+    }
+  }
+
+  public triggerTouchFireEnd(): void {
+    this.shotBurstCount = 0;
+  }
+
+  public queueReload(): void {
+    this.reloadQueued = true;
+  }
+
+  public swapWeapon(): void {
+    this.switchWeapon(this.weapon === 'rifle' ? 'sidearm' : 'rifle');
+  }
+
+  private isAdsActive(): boolean {
+    return this.mouseAds || (this.touchMode && this.touchInput.ads);
   }
 
   private switchWeapon(w: WeaponId): void {
@@ -393,15 +473,16 @@ export class GameEngine {
 
   private tryShoot(): void {
     if (!this.localAlive) return;
-    if (document.pointerLockElement !== this.canvas) return;
+    if (!this.touchMode && document.pointerLockElement !== this.canvas) return;
     const now = performance.now();
     const cfg = WEAPONS[this.weapon];
     if (now - this.lastShotAt < cfg.fireIntervalMs) return;
     this.lastShotAt = now;
     this.shotBurstCount += 1;
 
-    const sprinting = this.keys.has('ShiftLeft') && !this.mouseAds;
-    const spread = sprinting ? cfg.sprintSpread : this.mouseAds ? cfg.adsSpread : cfg.hipSpread;
+    const ads = this.isAdsActive();
+    const sprinting = (this.keys.has('ShiftLeft') || this.touchInput.sprint) && !ads;
+    const spread = sprinting ? cfg.sprintSpread : ads ? cfg.adsSpread : cfg.hipSpread;
 
     const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
     dir.x += (Math.random() - 0.5) * spread;
@@ -409,7 +490,7 @@ export class GameEngine {
     dir.z += (Math.random() - 0.5) * spread;
     dir.normalize();
 
-    const mult = this.mouseAds ? cfg.adsRecoilMult : 1.0;
+    const mult = ads ? cfg.adsRecoilMult : 1.0;
     const yawDir = Math.sin(this.shotBurstCount * 0.7) * cfg.recoilYawMax * mult;
     this.camCtrl.addRecoil(cfg.recoilPitch * mult, yawDir);
     this.viewmodel.triggerFire();
@@ -448,6 +529,12 @@ export class GameEngine {
     if (this.keys.has('KeyD')) moveX += 1;
     if (this.keys.has('KeyW')) moveZ -= 1;
     if (this.keys.has('KeyS')) moveZ += 1;
+    if (this.touchMode) {
+      moveX = THREE.MathUtils.clamp(moveX + this.touchInput.moveX, -1, 1);
+      moveZ = THREE.MathUtils.clamp(moveZ + this.touchInput.moveZ, -1, 1);
+    }
+
+    const ads = this.isAdsActive();
 
     return {
       seq: ++this.inputSeq,
@@ -455,16 +542,23 @@ export class GameEngine {
       moveZ,
       yaw: this.camCtrl.yaw,
       pitch: this.camCtrl.pitch,
-      jump: this.keys.has('Space'),
-      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
-      crouch: this.keys.has('ControlLeft') || this.keys.has('ControlRight'),
-      ads: this.mouseAds,
+      jump: this.keys.has('Space') || (this.touchMode && this.touchInput.jump),
+      sprint:
+        (this.keys.has('ShiftLeft') ||
+          this.keys.has('ShiftRight') ||
+          (this.touchMode && this.touchInput.sprint)) &&
+        !ads,
+      crouch:
+        this.keys.has('ControlLeft') ||
+        this.keys.has('ControlRight') ||
+        (this.touchMode && this.touchInput.crouch),
+      ads,
       weapon: this.weapon,
       reload: this.reloadQueued || this.keys.has('KeyR')
     };
   }
 
-  private cycleSpectator(dir: number): void {
+  public cycleSpectator(dir: number): void {
     const alive = Array.from(this.entities.values()).filter((e) => e.alive);
     if (alive.length === 0) return;
     this.spectateIdx = (this.spectateIdx + dir + alive.length) % alive.length;
@@ -530,7 +624,8 @@ export class GameEngine {
     this.updateAdaptiveQuality(frameMs, now);
     this.elapsedMenu += dt;
 
-    if (this.mode !== 'menu' && this.mouseFire && WEAPONS[this.weapon].automatic) {
+    const firingAuto = this.mouseFire || (this.touchMode && this.touchInput.fire);
+    if (this.mode !== 'menu' && firingAuto && WEAPONS[this.weapon].automatic) {
       this.tryShoot();
     }
 
@@ -580,6 +675,7 @@ export class GameEngine {
       this.camCtrl.updateMenuOrbit(this.elapsedMenu);
     } else {
       this.viewmodel.root.visible = this.localAlive;
+      const ads = this.isAdsActive();
       let spectatingName: string | null = null;
       if (this.localAlive) {
         if (this.mode === 'online' && !this.predictorReady) {
@@ -587,8 +683,8 @@ export class GameEngine {
         }
         const localSnap = this.lastSnapshot?.players.find((p) => p.id === this.localPlayerId);
         const speed = localSnap ? Math.hypot(localSnap.vx, localSnap.vz) : 0;
-        this.camCtrl.updateFPS(this.localEye.x, this.localEye.y, this.localEye.z, this.mouseAds, dt);
-        this.viewmodel.update(dt, speed, this.mouseAds, this.localReloading);
+        this.camCtrl.updateFPS(this.localEye.x, this.localEye.y, this.localEye.z, ads, dt);
+        this.viewmodel.update(dt, speed, ads, this.localReloading);
       } else {
         const alive = Array.from(this.entities.values()).filter((e) => e.alive);
         if (alive.length > 0) {
@@ -600,7 +696,7 @@ export class GameEngine {
 
       const snap = this.lastSnapshot;
       const cfg = WEAPONS[this.weapon];
-      const sprinting = this.keys.has('ShiftLeft') && !this.mouseAds;
+      const sprinting = (this.keys.has('ShiftLeft') || (this.touchMode && this.touchInput.sprint)) && !ads;
       if (this.localAlive && now - this.lastAimCheckAt >= 66) {
         this.lastAimCheckAt = now;
         if (this.mode === 'practice') {
@@ -626,9 +722,9 @@ export class GameEngine {
         ammo: this.localAmmo,
         magSize: cfg.magSize,
         reloading: this.localReloading,
-        ads: this.mouseAds,
+        ads,
         aimingAtEnemy,
-        spread: sprinting ? 22 : this.mouseAds ? 4 : 11,
+        spread: sprinting ? 22 : ads ? 4 : 11,
         roundNumber: snap?.roundNumber ?? 1,
         totalRounds: snap?.totalRounds ?? 3,
         timeRemaining: snap?.roundTimeRemainingSec ?? 300,
@@ -637,7 +733,8 @@ export class GameEngine {
         lobbyId: this.localLobbyId,
         alive: this.localAlive,
         respawnRemainingSec: this.localRespawnSec,
-        spectatingName
+        spectatingName,
+        touchMode: this.touchMode
       });
     }
 

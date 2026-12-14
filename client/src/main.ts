@@ -73,7 +73,8 @@ engine = new GameEngine(canvas, {
   onTakeDamage: () => ui.triggerTakeDamage(),
   onKillFeed: (ev) => ui.pushKillFeed(ev),
   onRoundBanner: (p) => ui.showIntermission(p),
-  onPauseToggle: () => ui.togglePause()
+  onPauseToggle: () => ui.togglePause(),
+  onInputModeChange: (isTouch) => ui?.setTouchMode(isTouch)
 });
 engine.attachNetwork(net);
 
@@ -169,13 +170,21 @@ ui = new UIManager(
       engine.returnToMenu();
       ui.roomState = null;
       ui.setScreen('menu');
-    }
+    },
+    onTouchLook: (dx, dy) => engine.applyTouchLook(dx, dy),
+    onTouchFireStart: () => engine.triggerTouchFireStart(),
+    onTouchFireEnd: () => engine.triggerTouchFireEnd(),
+    onTouchReload: () => engine.queueReload(),
+    onTouchSwapWeapon: () => engine.swapWeapon(),
+    onTouchSpectate: (dir) => engine.cycleSpectator(dir)
   },
   {
     playerName: initialPlayerName,
-    inviteCode: initialInviteCode
+    inviteCode: initialInviteCode,
+    touchMode: engine.isTouchMode()
   }
 );
+engine.setTouchInputState(ui.touchControls.state);
 
 // Refresh/reload recovery: a stored tab session is the strongest resume path.
 const canResumeStoredSession =
