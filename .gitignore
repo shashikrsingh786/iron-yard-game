@@ -3,3 +3,6 @@ dist/
 .env
 .env.*
 *.log
+.agents/
+client/_deploy_gh.mjs
+client/_vite.config.clean.ts
