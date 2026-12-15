@@ -49,7 +49,6 @@ export class TouchControls {
   private joyTouchId: number | null = null;
   private joyCenterX = 0;
   private joyCenterY = 0;
-  private readonly joyMaxRadius = 44;
 
   private lookTouchId: number | null = null;
   private lookLastX = 0;
@@ -178,6 +177,7 @@ export class TouchControls {
       this.callbacks.onFireEnd();
     }
     this.btnFire?.classList.remove('active');
+    this.joyZone?.classList.remove('active');
     if (this.joyKnob) {
       this.joyKnob.style.transform = 'translate3d(0px, 0px, 0)';
     }
@@ -186,6 +186,12 @@ export class TouchControls {
 
   private baseRadius(): number {
     return (this.joyBase?.offsetWidth || 118) / 2;
+  }
+
+  /** Max distance the knob can travel while staying fully inside the base. */
+  private maxKnobTravel(): number {
+    const knobRadius = (this.joyKnob?.offsetWidth || 54) / 2;
+    return Math.max(22, this.baseRadius() - knobRadius - 1);
   }
 
   private clampCenter(clientX: number, clientY: number): { x: number; y: number } {
@@ -228,22 +234,27 @@ export class TouchControls {
     const dx = clientX - this.joyCenterX;
     const dy = clientY - this.joyCenterY;
     const dist = Math.hypot(dx, dy);
-    const maxR = this.joyMaxRadius;
+    const maxR = this.maxKnobTravel();
     const clampedDist = Math.min(dist, maxR);
-    const angle = Math.atan2(dy, dx);
-    const clampedX = Math.cos(angle) * clampedDist;
-    const clampedY = Math.sin(angle) * clampedDist;
+    const dirX = dist > 0.001 ? dx / dist : 0;
+    const dirY = dist > 0.001 ? dy / dist : 0;
+    const clampedX = dirX * clampedDist;
+    const clampedY = dirY * clampedDist;
 
     if (this.joyKnob) {
       this.joyKnob.style.transform = `translate3d(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px, 0)`;
     }
 
-    const normX = clampedX / maxR;
-    const normY = clampedY / maxR;
-    const deadzone = 0.14;
-    this.state.moveX = Math.abs(normX) < deadzone ? 0 : normX;
-    this.state.moveZ = Math.abs(normY) < deadzone ? 0 : normY;
-    this.state.sprint = dist > maxR * 0.85 && normY < -0.5;
+    // Raw push 0..1, remove deadzone then apply a responsive curve so a
+    // comfortable thumb movement already reaches walking/full speed.
+    const raw = Math.min(1, dist / maxR);
+    const deadzone = 0.1;
+    const adjusted = raw <= deadzone ? 0 : (raw - deadzone) / (1 - deadzone);
+    const magnitude = Math.pow(adjusted, 0.65);
+
+    this.state.moveX = dirX * magnitude;
+    this.state.moveZ = dirY * magnitude;
+    this.state.sprint = raw > 0.9 && dirY < -0.4;
   }
 
   private bindEvents(): void {
@@ -272,6 +283,7 @@ export class TouchControls {
         this.joyCenterX = rect.left + rect.width / 2;
         this.joyCenterY = rect.top + rect.height / 2;
         this.joyTouchId = touch.identifier;
+        this.joyZone?.classList.add('active');
         this.placeBaseAt(touch.clientX, touch.clientY);
         this.updateJoystick(touch.clientX, touch.clientY);
       },
@@ -359,6 +371,7 @@ export class TouchControls {
           this.state.moveX = 0;
           this.state.moveZ = 0;
           this.state.sprint = false;
+          this.joyZone?.classList.remove('active');
           if (this.joyKnob) {
             this.joyKnob.style.transform = 'translate3d(0px, 0px, 0)';
           }
