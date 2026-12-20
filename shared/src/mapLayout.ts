@@ -96,16 +96,48 @@ export const MAP_BOXES: MapBoxDef[] = [
 
 export const FOUNDRY_TARGET_SIZE = 240;
 
+// Verified against map_foundry.glb collision mesh via 3D flood-fill + 8-direction
+// clearance checks (ankle/waist/head): every point is on the main floor (y ≈ 3.57),
+// connected to the playable yard, spaced ≥ 2.8m apart, with ≥ 2.96m clear radius.
+const ALPHA_SPAWNS: ReadonlyArray<readonly [number, number]> = [
+  [-9, 17],
+  [-9, 25],
+  [14, 26],
+  [-9, 14],
+  [-12, 18],
+  [-7, 27],
+  [-15, 19],
+  [-12, 15],
+  [14, 23],
+  [19, 22],
+  [-7, 12],
+  [20, 19],
+  [-4, 27],
+  [-5, 18],
+  [-11, 27]
+];
+
+const BRAVO_SPAWNS: ReadonlyArray<readonly [number, number]> = [
+  [-7, -16],
+  [-7, -20],
+  [-7, -27],
+  [-10, -16],
+  [14, -26],
+  [18, -14],
+  [-7, -13],
+  [-10, -19],
+  [-5, -18],
+  [-12, -14],
+  [-7, -23],
+  [20, -16],
+  [-15, -12],
+  [20, -12],
+  [16, -12]
+];
+
 export function getTeamSpawns(team: TeamId): SpawnPoint[] {
   const isAlpha = team === 'alpha';
-  const zRows = isAlpha ? [16, 20, 24] : [-16, -20, -24];
-  const xCols = [-12, -6, 0, 6, 12];
+  const coords = isAlpha ? ALPHA_SPAWNS : BRAVO_SPAWNS;
   const yaw = isAlpha ? 0 : Math.PI;
-  const spawns: SpawnPoint[] = [];
-  for (const z of zRows) {
-    for (const x of xCols) {
-      spawns.push({ x, y: 6.0, z, yaw });
-    }
-  }
-  return spawns;
+  return coords.map(([x, z]) => ({ x, y: 6.0, z, yaw }));
 }

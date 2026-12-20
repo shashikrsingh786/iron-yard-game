@@ -7,6 +7,7 @@ export class FPSCameraController {
 
   private visualKickPitch = 0;
   private visualKickYaw = 0;
+  private visualKickRoll = 0;
   private currentFov = 75;
   private smoothEyeY: number | null = null;
 
@@ -58,21 +59,29 @@ export class FPSCameraController {
     this.visualKickYaw += yawKick * 0.55;
   }
 
+  /** Subtle directional screen flinch when hit; never shifts true aim (`pitch`/`yaw`). */
+  public addDamagePunch(pitchKick: number, yawKick: number, rollKick: number): void {
+    this.visualKickPitch = THREE.MathUtils.clamp(this.visualKickPitch + pitchKick, -0.06, 0.06);
+    this.visualKickYaw = THREE.MathUtils.clamp(this.visualKickYaw + yawKick, -0.055, 0.055);
+    this.visualKickRoll = THREE.MathUtils.clamp(this.visualKickRoll + rollKick, -0.055, 0.055);
+  }
+
   public updateFPS(eyeX: number, eyeY: number, eyeZ: number, ads: boolean, dt: number): void {
     const decay = Math.exp(-16 * dt);
     this.visualKickPitch *= decay;
     this.visualKickYaw *= decay;
+    this.visualKickRoll *= Math.exp(-14 * dt);
 
     if (this.smoothEyeY === null) this.smoothEyeY = eyeY;
-    else this.smoothEyeY += (eyeY - this.smoothEyeY) * Math.min(1, 16 * dt);
+    else this.smoothEyeY += (eyeY - this.smoothEyeY) * (1 - Math.exp(-20 * dt));
 
     this.camera.position.set(eyeX, this.smoothEyeY, eyeZ);
     this.camera.rotation.y = this.yaw + this.visualKickYaw;
     this.camera.rotation.x = THREE.MathUtils.clamp(this.pitch + this.visualKickPitch, -1.45, 1.45);
-    this.camera.rotation.z = 0;
+    this.camera.rotation.z = this.visualKickRoll;
 
     const targetFov = ads ? 56 : 75;
-    this.currentFov += (targetFov - this.currentFov) * Math.min(1, 14 * dt);
+    this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-18 * dt));
     if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();

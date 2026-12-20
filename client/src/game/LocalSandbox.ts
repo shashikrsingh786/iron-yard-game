@@ -1,8 +1,8 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   ADS_SPEED,
+  constrainSlide,
   AIR_ACCEL,
-  CROUCH_EYE_HEIGHT,
   CROUCH_SPEED,
   GRAVITY_Y,
   GROUND_ACCEL,
@@ -10,12 +10,16 @@ import {
   JUMP_IMPULSE,
   MAX_PLAYER_HP,
   PLAYER_CAPSULE_RADIUS,
+  PLAYER_CROUCH_HALF_HEIGHT,
   PLAYER_STANDING_HALF_HEIGHT,
   RESPAWN_DURATION_SEC,
   SPRINT_SPEED,
-  STANDING_EYE_HEIGHT,
   WALK_SPEED,
   WEAPONS,
+  computeWeaponDamage,
+  getPlayerCenterOffset,
+  getPlayerEyeY,
+  getPlayerFeetY,
   getTeamSpawns,
   type IntermissionPayload,
   type LobbyPlayerInfo,
@@ -28,7 +32,11 @@ import {
   type WeaponId,
   type WorldSnapshot
 } from '@wobble/shared';
-import { createFoundryWorld, loadFoundryChunks } from './mapCollision.js';
+import { clearSight, playerHit, createFoundryWorld, loadFoundryChunks } from './mapCollision.js';
+
+/** Bots restock on respawn; this keeps them supplied between respawns too. */
+const BOT_RESERVE_AMMO = 900;
+const IDENTITY_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
 
 interface SandboxPlayer {
   id: string;
@@ -49,6 +57,7 @@ interface SandboxPlayer {
   weapon: WeaponId;
   hp: number;
   ammo: Record<WeaponId, number>;
+  reserve: Record<WeaponId, number>;
   reloadingUntil: number;
   lastShotAt: number;
   lastJumpAt: number;
@@ -56,6 +65,11 @@ interface SandboxPlayer {
   alive: boolean;
   respawnAtMs: number | null;
   botPhase: number;
+  // Velocity of a short, collision-tested path. Only AI reuses a path.
+  path: { x: number; y: number; z: number; remaining: number; phase: number };
+  nextSightCheck?: number;
+  obstacleUntil?: number;
+  blocked?: boolean;
 }
 
 export class LocalSandbox {
@@ -80,6 +94,11 @@ export class LocalSandbox {
   }
 
   public startRound(localName = 'You'): LobbyPlayerInfo[] {
+    if (this.roundNumber > 3) {
+      this.roundNumber = 1;
+      this.scores = { alpha: 0, bravo: 0 };
+    }
+    this.world?.free();
     this.world = createFoundryWorld(this.cachedChunks ?? []);
     this.players.clear();
     this.roundKills = { alpha: 0, bravo: 0 };
@@ -95,9 +114,9 @@ export class LocalSandbox {
       const sp = (team === 'alpha' ? alphaSpawns : bravoSpawns)[idx % 15];
       // Raycast from y=6.5 (below shed roofs at 240 scale) so player spawns planted on ground on frame 0
       const spawnRay = new RAPIER.Ray({ x: sp.x, y: 6.5, z: sp.z }, { x: 0, y: -1, z: 0 });
-      const groundHit = this.world.castRay(spawnRay, 9.0, true);
+      const groundHit = this.world.castRay(spawnRay, 9.0, true, RAPIER.QueryFilterFlags.ONLY_FIXED);
       const groundY = groundHit ? 6.5 - groundHit.timeOfImpact : 3.5;
-      const spawnY = groundY + PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS + 0.02;
+      const spawnY = groundY + getPlayerCenterOffset(false) + 0.02;
       const body = this.world.createRigidBody(
         RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(sp.x, spawnY, sp.z)
       );
@@ -127,12 +146,17 @@ export class LocalSandbox {
         weapon: 'rifle',
         hp: MAX_PLAYER_HP,
         ammo: { rifle: WEAPONS.rifle.magSize, sidearm: WEAPONS.sidearm.magSize },
+        reserve: {
+          rifle: isBot ? BOT_RESERVE_AMMO : WEAPONS.rifle.reserveAmmo,
+          sidearm: isBot ? BOT_RESERVE_AMMO : WEAPONS.sidearm.reserveAmmo
+        },
         reloadingUntil: 0,
         lastShotAt: 0,
         lastJumpAt: 0,
         grounded: true,
         alive: true,
         respawnAtMs: null,
+        path: { x: 0, y: 0, z: 0, remaining: 0, phase: this.players.size / 20 },
         botPhase: idx * 1.3 + (team === 'bravo' ? 3.1 : 0)
       });
       lobby.push({
@@ -158,80 +182,40 @@ export class LocalSandbox {
     return lobby;
   }
 
-  public isAimingAtEnemy(
-    ox: number, oy: number, oz: number,
-    dx: number, dy: number, dz: number
-  ): boolean {
-    if (!this.world || this.roundEnded) return false;
-    const dLen = Math.hypot(dx, dy, dz) || 1;
-    const ndx = dx / dLen;
-    const ndy = dy / dLen;
-    const ndz = dz / dLen;
-
-    let bestDist = 120;
-    const ray = new RAPIER.Ray({ x: ox, y: oy, z: oz }, { x: ndx, y: ndy, z: ndz });
-    const envHit = this.world.castRay(ray, 120, true, undefined, undefined, undefined, undefined, (col) => {
-      for (const p of this.players.values()) {
-        if (p.collider.handle === col.handle) return false;
-      }
-      return true;
-    });
-    if (envHit) bestDist = Math.min(bestDist, envHit.timeOfImpact);
-
-    for (const c of this.players.values()) {
-      if (!c.alive || c.team === 'alpha') continue;
-      const cp = c.body.translation();
-      const feetY = cp.y - (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS);
-      const headY = feetY + (c.crouch ? 1.08 : 1.64);
-      const bodyTopY = feetY + (c.crouch ? 0.92 : 1.42);
-
-      // Head sphere
-      const vx = ox - cp.x, vy = oy - headY, vz = oz - cp.z;
-      const b = vx * ndx + vy * ndy + vz * ndz;
-      const disc = b * b - (vx * vx + vy * vy + vz * vz - 0.24 * 0.24);
-      if (disc >= 0) {
-        const t = -b - Math.sqrt(disc);
-        if (t >= 0 && t < bestDist) return true;
-      }
-
-      // Body cylinder
-      const a = ndx * ndx + ndz * ndz;
-      if (a > 1e-6) {
-        const b2 = (ox - cp.x) * ndx + (oz - cp.z) * ndz;
-        const c2 = (ox - cp.x) ** 2 + (oz - cp.z) ** 2 - 0.38 * 0.38;
-        const disc2 = b2 * b2 - a * c2;
-        if (disc2 >= 0) {
-          const t2 = (-b2 - Math.sqrt(disc2)) / a;
-          const yAt = oy + ndy * t2;
-          if (t2 >= 0 && t2 < bestDist && yAt >= feetY && yAt <= bodyTopY) return true;
-        }
-      }
-    }
-    return false;
+  public canSee(origin: RAPIER.Vector, direction: RAPIER.Vector, distance: number): boolean {
+    return !this.roundEnded && clearSight(this.world, origin, direction, distance);
   }
 
   public getLocalEye(): { x: number; y: number; z: number } {
     const p = this.players.get('local');
     if (!p) return { x: -34, y: 1.6, z: 0 };
     const pos = p.body.translation();
-    const feetY = pos.y - (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS);
-    return { x: pos.x, y: feetY + (p.crouch ? CROUCH_EYE_HEIGHT : STANDING_EYE_HEIGHT), z: pos.z };
+    return { x: pos.x, y: getPlayerEyeY(pos.y, p.crouch), z: pos.z };
   }
 
   public shoot(
     shooterId: string,
     weapon: WeaponId,
-    ox: number, oy: number, oz: number,
-    dx: number, dy: number, dz: number
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number
   ): ShotConfirmedEvent | null {
     const shooter = this.players.get(shooterId);
     if (!shooter || !shooter.alive || this.roundEnded) return null;
 
     const nowMs = performance.now();
     const cfg = WEAPONS[weapon];
+    if (shooter.weapon !== weapon) return null;
+    if (nowMs < shooter.reloadingUntil) return null;
+    if (shooter.ammo[weapon] <= 0) return null;
     if (nowMs - shooter.lastShotAt < cfg.fireIntervalMs * 0.9) return null;
 
     shooter.lastShotAt = nowMs;
+    // A shot only counts once it passes the weapon, ammo and reload checks.
+    shooter.ammo[weapon] -= 1;
 
     const dLen = Math.hypot(dx, dy, dz) || 1;
     const ndx = dx / dLen;
@@ -240,12 +224,7 @@ export class LocalSandbox {
 
     let bestDist = cfg.range;
     const ray = new RAPIER.Ray({ x: ox, y: oy, z: oz }, { x: ndx, y: ndy, z: ndz });
-    const envHit = this.world.castRay(ray, cfg.range, true, undefined, undefined, undefined, undefined, (col) => {
-      for (const p of this.players.values()) {
-        if (p.collider.handle === col.handle) return false;
-      }
-      return true;
-    });
+    const envHit = this.world.castRay(ray, cfg.range, true, RAPIER.QueryFilterFlags.ONLY_FIXED);
     if (envHit) bestDist = Math.min(bestDist, envHit.timeOfImpact);
 
     let hitPlayer: SandboxPlayer | null = null;
@@ -254,50 +233,30 @@ export class LocalSandbox {
     for (const c of this.players.values()) {
       if (!c.alive || c.team === shooter.team || c.id === shooter.id) continue;
       const cp = c.body.translation();
-      const feetY = cp.y - (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS);
-      const headY = feetY + (c.crouch ? 1.08 : 1.64);
-      const bodyTopY = feetY + (c.crouch ? 0.92 : 1.42);
-
-      // Head sphere
-      const vx = ox - cp.x, vy = oy - headY, vz = oz - cp.z;
-      const b = vx * ndx + vy * ndy + vz * ndz;
-      const disc = b * b - (vx * vx + vy * vy + vz * vz - 0.21 * 0.21);
-      if (disc >= 0) {
-        const t = -b - Math.sqrt(disc);
-        if (t >= 0 && t < bestDist) {
-          bestDist = t;
-          hitPlayer = c;
-          hitZone = 'head';
-        }
-      }
-
-      // Body cylinder
-      const a = ndx * ndx + ndz * ndz;
-      if (a > 1e-6) {
-        const b2 = (ox - cp.x) * ndx + (oz - cp.z) * ndz;
-        const c2 = (ox - cp.x) ** 2 + (oz - cp.z) ** 2 - 0.36 * 0.36;
-        const disc2 = b2 * b2 - a * c2;
-        if (disc2 >= 0) {
-          const t2 = (-b2 - Math.sqrt(disc2)) / a;
-          const yAt = oy + ndy * t2;
-          if (t2 >= 0 && t2 < bestDist && yAt >= feetY && yAt <= bodyTopY) {
-            bestDist = t2;
-            hitPlayer = c;
-            hitZone = 'body';
-          }
-        }
-      }
+      const feetY = getPlayerFeetY(cp.y, c.crouch);
+      const hit = playerHit(ray.origin, ray.dir, cp.x, feetY, cp.z, c.crouch, bestDist);
+      if (!hit) continue;
+      hitPlayer = c;
+      bestDist = hit.distance;
+      hitZone = hit.zone;
     }
 
-    const hitPoint: [number, number, number] = [ox + ndx * bestDist, oy + ndy * bestDist, oz + ndz * bestDist];
+    const hitPoint: [number, number, number] = [
+      ox + ndx * bestDist,
+      oy + ndy * bestDist,
+      oz + ndz * bestDist
+    ];
     let damage: number | undefined;
     let eliminated = false;
 
     if (hitPlayer) {
-      damage = hitZone === 'head' ? cfg.headDamage : cfg.bodyDamage;
+      // Longer shots lose stopping power, so health is chipped rather than
+      // deleted at the same rate across the whole yard.
+      damage = computeWeaponDamage(weapon, hitZone, bestDist);
       hitPlayer.hp = Math.max(0, hitPlayer.hp - damage);
       if (hitPlayer.hp <= 0) {
         hitPlayer.alive = false;
+        hitPlayer.collider.setEnabled(false);
         hitPlayer.respawnAtMs = nowMs + RESPAWN_DURATION_SEC * 1000;
         this.roundKills[shooter.team] += 1;
         eliminated = true;
@@ -327,7 +286,7 @@ export class LocalSandbox {
     onShot: (ev: ShotConfirmedEvent) => void,
     onRoundEnd: (payload: IntermissionPayload) => void
   ): WorldSnapshot {
-    const clampedDt = Math.min(0.05, dt);
+    const clampedDt = Math.max(0.001, Math.min(0.05, dt));
     const nowMs = performance.now();
     this.tick += 1;
     this.roundTimeRemaining = Math.max(0, this.roundTimeRemaining - clampedDt);
@@ -335,22 +294,62 @@ export class LocalSandbox {
     const alphaSpawns = getTeamSpawns('alpha');
     const bravoSpawns = getTeamSpawns('bravo');
 
+    const viewer = this.players.get('local')!.body.translation();
     for (const p of this.players.values()) {
       if (!p.alive && p.respawnAtMs !== null && nowMs >= p.respawnAtMs) {
         p.respawnAtMs = null;
+        p.collider.setEnabled(true);
+        p.grounded = true;
+        p.path.remaining = 0;
+        p.blocked = false;
         const sp = (p.team === 'alpha' ? alphaSpawns : bravoSpawns)[Math.floor(Math.random() * 5)];
         const ray = new RAPIER.Ray({ x: sp.x, y: 6.5, z: sp.z }, { x: 0, y: -1, z: 0 });
-        const hit = this.world.castRay(ray, 9.0, true);
+        const hit = this.world.castRay(ray, 9.0, true, RAPIER.QueryFilterFlags.ONLY_FIXED);
         const gy = hit ? 6.5 - hit.timeOfImpact : 3.5;
-        p.body.setNextKinematicTranslation({ x: sp.x, y: gy + PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS + 0.02, z: sp.z });
+        p.collider.setHalfHeight(PLAYER_STANDING_HALF_HEIGHT);
+        p.body.setTranslation({ x: sp.x, y: gy + getPlayerCenterOffset(false) + 0.02, z: sp.z }, true);
+        p.body.setNextKinematicTranslation({
+          x: sp.x,
+          y: gy + getPlayerCenterOffset(false) + 0.02,
+          z: sp.z
+        });
+        p.vx = 0;
+        p.vy = 0;
+        p.vz = 0;
+        p.crouch = false;
+        p.sprint = false;
+        p.ads = false;
         p.hp = MAX_PLAYER_HP;
         p.ammo.rifle = WEAPONS.rifle.magSize;
         p.ammo.sidearm = WEAPONS.sidearm.magSize;
+        p.reserve.rifle = p.isBot ? BOT_RESERVE_AMMO : WEAPONS.rifle.reserveAmmo;
+        p.reserve.sidearm = p.isBot ? BOT_RESERVE_AMMO : WEAPONS.sidearm.reserveAmmo;
+        p.reloadingUntil = 0;
         p.alive = true;
       }
       if (!p.alive) continue;
-      const input = p.isBot ? this.computeBotInput(p, nowMs, onShot) : localInput;
-      this.applyInput(p, input, clampedDt, nowMs);
+      const path = p.path;
+      if (path.remaining + 1e-6 < clampedDt) {
+        const input = p.isBot ? this.computeBotInput(p, nowMs, onShot) : localInput;
+        let horizon = clampedDt;
+        if (p.isBot && p.grounded) {
+          const pos = p.body.translation();
+          const nearby = (pos.x - viewer.x) ** 2 + (pos.z - viewer.z) ** 2 < 16 ** 2;
+          // Stagger the first sweeps. Continue advancing bodies every frame
+          // so hit tests and visible positions always refer to the same point.
+          const period = nearby ? 1 / 30 : 1 / 20;
+          const duration = this.tick === 1 ? period * path.phase : period;
+          horizon = Math.max(clampedDt, duration);
+        }
+        this.applyInput(p, input, horizon, nowMs);
+      }
+      const pos = p.body.translation();
+      p.body.setNextKinematicTranslation({
+        x: pos.x + path.x * clampedDt,
+        y: pos.y + path.y * clampedDt,
+        z: pos.z + path.z * clampedDt
+      });
+      path.remaining -= clampedDt;
     }
 
     this.world.timestep = clampedDt;
@@ -369,9 +368,9 @@ export class LocalSandbox {
         x: pos.x,
         y: pos.y,
         z: pos.z,
-        vx: p.vx,
-        vy: p.vy,
-        vz: p.vz,
+        vx: p.path.x,
+        vy: p.grounded ? 0 : p.vy,
+        vz: p.path.z,
         yaw: p.yaw,
         pitch: p.pitch,
         crouch: p.crouch,
@@ -380,6 +379,7 @@ export class LocalSandbox {
         weapon: p.weapon,
         hp: p.hp,
         ammo: p.ammo[p.weapon],
+        reserveAmmo: p.reserve[p.weapon],
         reloading: p.reloadingUntil > 0 && nowMs < p.reloadingUntil,
         alive: p.alive,
         respawnRemainingSec,
@@ -445,6 +445,7 @@ export class LocalSandbox {
       }
     }
 
+    let pitch = 0;
     let yaw = bot.team === 'alpha' ? -Math.PI / 2 : Math.PI / 2;
     let moveX = Math.sin(nowMs * 0.0018 + bot.botPhase) * 0.35;
     let moveZ = -0.8;
@@ -455,28 +456,38 @@ export class LocalSandbox {
       const dz = ep.z - pos.z;
       yaw = Math.atan2(-dx, -dz);
 
-      // Line of sight check -> shoot with fair human-like burst cadence & spread
-      const len = Math.hypot(dx, ep.y - pos.y, dz) || 1;
-      const ray = new RAPIER.Ray({ x: pos.x, y: pos.y + 0.5, z: pos.z }, { x: dx / len, y: (ep.y - pos.y) / len, z: dz / len });
-      const wall = this.world.castRay(ray, len, true, undefined, undefined, undefined, undefined, (col) => {
-        for (const p of this.players.values()) if (p.collider.handle === col.handle) return false;
-        return true;
-      });
-
-      if (!wall && nowMs - bot.lastShotAt > 520) {
-        const spread = 0.13;
-        const shot = this.shoot(
-          bot.id,
-          'rifle',
-          pos.x,
-          pos.y + 0.5,
-          pos.z,
-          dx / len + (Math.random() - 0.5) * spread,
-          (ep.y - pos.y) / len + (Math.random() - 0.5) * spread,
-          dz / len + (Math.random() - 0.5) * spread
+      const dy = ep.y - pos.y;
+      pitch = Math.atan2(dy, Math.max(0.001, bestDist));
+      moveZ = bestDist > 13 ? -0.7 : bestDist < 6 ? 0.28 : -0.09;
+      // Only query the arena when the bot is able to shoot. Characters are
+      // kinematic, so the fixed-only filter excludes them without JS callbacks.
+      const len = Math.hypot(dx, dy, dz) || 1;
+      if (
+        nowMs - bot.lastShotAt > 520 &&
+        bot.ammo.rifle > 0 &&
+        nowMs >= bot.reloadingUntil &&
+        nowMs >= (bot.nextSightCheck ?? 0)
+      ) {
+        bot.nextSightCheck = nowMs + 75;
+        const ray = new RAPIER.Ray(
+          { x: pos.x, y: pos.y + 0.5, z: pos.z },
+          { x: dx / len, y: dy / len, z: dz / len }
         );
-        if (shot) onShot(shot);
-        moveZ = bestDist > 13 ? -0.55 : 0.15;
+        const wall = this.world.castRay(ray, len, true, RAPIER.QueryFilterFlags.ONLY_FIXED);
+        if (!wall) {
+          const spread = 0.13;
+          const shot = this.shoot(
+            bot.id,
+            'rifle',
+            pos.x,
+            pos.y + 0.5,
+            pos.z,
+            dx / len + (Math.random() - 0.5) * spread,
+            (ep.y - pos.y) / len + (Math.random() - 0.5) * spread,
+            dz / len + (Math.random() - 0.5) * spread
+          );
+          if (shot) onShot(shot);
+        }
       }
     } else {
       const targetX = Math.sin(nowMs * 0.0005 + bot.botPhase) * 5;
@@ -486,11 +497,15 @@ export class LocalSandbox {
     }
 
     // Wall-avoidance steering so bots navigate around containers/walls cleanly
-    const fwdX = -Math.sin(yaw);
-    const fwdZ = -Math.cos(yaw);
-    const aheadRay = new RAPIER.Ray({ x: pos.x, y: pos.y + 0.2, z: pos.z }, { x: fwdX, y: 0, z: fwdZ });
-    const obstacle = this.world.castRay(aheadRay, 2.2, true, undefined, undefined, bot.collider);
-    if (obstacle) {
+    if (nowMs >= (bot.obstacleUntil ?? 0)) {
+      const aheadRay = new RAPIER.Ray(
+        { x: pos.x, y: pos.y + 0.2, z: pos.z },
+        { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }
+      );
+      bot.blocked = !!this.world.castRay(aheadRay, 2.2, true, undefined, undefined, bot.collider);
+      bot.obstacleUntil = nowMs + 75 + (bot.botPhase % 1) * 25;
+    }
+    if (bot.blocked) {
       moveX = (bot.botPhase % 2 < 1 ? 1 : -1) * 0.9;
       moveZ = -0.25;
     }
@@ -500,7 +515,7 @@ export class LocalSandbox {
       moveX,
       moveZ,
       yaw,
-      pitch: 0,
+      pitch,
       jump: false,
       sprint: !enemy,
       crouch: false,
@@ -510,19 +525,79 @@ export class LocalSandbox {
     };
   }
 
+  /** Standing up is only allowed when the taller capsule has headroom. */
+  private canStandUp(p: SandboxPlayer, pos: { x: number; y: number; z: number }): boolean {
+    const delta = PLAYER_STANDING_HALF_HEIGHT - PLAYER_CROUCH_HALF_HEIGHT;
+    const standing = new RAPIER.Capsule(PLAYER_STANDING_HALF_HEIGHT, PLAYER_CAPSULE_RADIUS);
+    const candidate = { x: pos.x, y: pos.y + delta + 0.01, z: pos.z };
+    const blocker = this.world.intersectionWithShape(
+      candidate,
+      IDENTITY_ROTATION,
+      standing,
+      undefined,
+      undefined,
+      p.collider,
+      p.body,
+      (col) => {
+        for (const other of this.players.values()) {
+          if (other.collider.handle === col.handle) return false;
+        }
+        return true;
+      }
+    );
+    return blocker === null;
+  }
+
   private applyInput(p: SandboxPlayer, input: PlayerInputPacket, dt: number, nowMs: number): void {
-    const pos = p.body.translation();
+    let pos = p.body.translation();
 
     p.yaw = input.yaw;
     p.pitch = input.pitch;
-    p.crouch = input.crouch;
+
+    // Stance changes reshape the real capsule and keep the feet planted while
+    // the body centre moves down/up. Release of Ctrl only stands if clear.
+    if (input.crouch !== p.crouch) {
+      const delta = PLAYER_STANDING_HALF_HEIGHT - PLAYER_CROUCH_HALF_HEIGHT;
+      if (input.crouch) {
+        p.crouch = true;
+        p.collider.setHalfHeight(PLAYER_CROUCH_HALF_HEIGHT);
+        p.body.setTranslation({ x: pos.x, y: pos.y - delta, z: pos.z }, true);
+        pos = p.body.translation();
+      } else if (this.canStandUp(p, pos)) {
+        p.crouch = false;
+        p.collider.setHalfHeight(PLAYER_STANDING_HALF_HEIGHT);
+        p.body.setTranslation({ x: pos.x, y: pos.y + delta, z: pos.z }, true);
+        pos = p.body.translation();
+      }
+    }
+
     p.ads = input.ads && !input.sprint;
-    p.sprint = input.sprint && !input.crouch && !input.ads && (Math.abs(input.moveX) > 0.05 || Math.abs(input.moveZ) > 0.05);
+    p.sprint =
+      input.sprint &&
+      !p.crouch &&
+      !input.ads &&
+      (Math.abs(input.moveX) > 0.05 || Math.abs(input.moveZ) > 0.05);
 
     if (input.weapon !== p.weapon) {
       p.weapon = input.weapon;
+      p.reloadingUntil = 0;
     }
-    p.reloadingUntil = 0;
+
+    // Finish an in-flight reload, then move rounds from reserve into the mag.
+    if (p.reloadingUntil > 0 && nowMs >= p.reloadingUntil) {
+      const cfg = WEAPONS[p.weapon];
+      const needed = cfg.magSize - p.ammo[p.weapon];
+      const loaded = Math.min(needed, p.reserve[p.weapon]);
+      p.ammo[p.weapon] += loaded;
+      p.reserve[p.weapon] -= loaded;
+      p.reloadingUntil = 0;
+    }
+    const cfg = WEAPONS[p.weapon];
+    const isReloading = p.reloadingUntil > nowMs;
+    const wantsReload = input.reload || p.ammo[p.weapon] <= 0;
+    if (!isReloading && wantsReload && p.ammo[p.weapon] < cfg.magSize && p.reserve[p.weapon] > 0) {
+      p.reloadingUntil = nowMs + cfg.reloadMs;
+    }
 
     const len = Math.hypot(input.moveX, input.moveZ);
     const nx = len > 1 ? input.moveX / len : input.moveX;
@@ -548,7 +623,11 @@ export class LocalSandbox {
 
     p.controller.computeColliderMovement(p.collider, { x: p.vx * dt, y: p.vy * dt, z: p.vz * dt });
     const moved = p.controller.computedMovement();
+    constrainSlide(moved, p.vx * dt, p.vz * dt);
     p.grounded = p.controller.computedGrounded();
-    p.body.setNextKinematicTranslation({ x: pos.x + moved.x, y: pos.y + moved.y, z: pos.z + moved.z });
+    p.path.x = moved.x / dt;
+    p.path.y = moved.y / dt;
+    p.path.z = moved.z / dt;
+    p.path.remaining = dt;
   }
 }

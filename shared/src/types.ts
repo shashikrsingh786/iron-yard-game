@@ -73,6 +73,9 @@ export interface ShotRequestPacket {
 
 export interface PlayerSnapshot {
   id: string;
+  /** Last movement command simulated on the server. Offline frames omit it. */
+  lastInputSeq?: number;
+  grounded?: boolean;
   team: TeamId;
   x: number;
   y: number;
@@ -88,6 +91,7 @@ export interface PlayerSnapshot {
   weapon: WeaponId;
   hp: number;
   ammo: number;
+  reserveAmmo: number;
   reloading: boolean;
   alive: boolean;
   respawnRemainingSec: number;

@@ -3,8 +3,8 @@ import path from 'node:path';
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   ADS_SPEED,
+  constrainSlide,
   AIR_ACCEL,
-  CROUCH_EYE_HEIGHT,
   CROUCH_SPEED,
   FOUNDRY_TARGET_SIZE,
   GRAVITY_Y,
@@ -13,18 +13,24 @@ import {
   JUMP_IMPULSE,
   MAX_PLAYER_HP,
   PLAYER_CAPSULE_RADIUS,
+  PLAYER_CROUCH_HALF_HEIGHT,
   PLAYER_STANDING_HALF_HEIGHT,
   SPRINT_SPEED,
-  STANDING_EYE_HEIGHT,
   WALK_SPEED,
   WEAPONS,
+  computeWeaponDamage,
   extractGlbTrimeshes,
+  getPlayerCenterOffset,
+  getPlayerEyeY,
+  getPlayerFeetY,
   type HitZone,
   type PlayerInputPacket,
   type TeamId,
   type TrimeshChunk,
   type WeaponId
 } from '@wobble/shared';
+
+const IDENTITY_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
 
 let cachedMapChunks: TrimeshChunk[] | null = null;
 function getFoundryChunks(): TrimeshChunk[] {
@@ -69,6 +75,7 @@ export interface SimPlayer {
   weapon: WeaponId;
   hp: number;
   ammo: Record<WeaponId, number>;
+  reserve: Record<WeaponId, number>;
   reloadingUntil: number;
   lastShotAt: number;
   lastJumpAt: number;
@@ -153,9 +160,9 @@ export class PhysicsWorld {
 
   public addPlayer(id: string, team: TeamId, x: number, y: number, z: number, yaw: number): SimPlayer {
     const spawnRay = new RAPIER.Ray({ x, y: 6.5, z }, { x: 0, y: -1, z: 0 });
-    const groundHit = this.world.castRay(spawnRay, 9.0, true);
+    const groundHit = this.world.castRay(spawnRay, 9.0, true, RAPIER.QueryFilterFlags.ONLY_FIXED);
     const groundY = groundHit ? 6.5 - groundHit.timeOfImpact : 3.5;
-    const spawnY = groundY + PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS + 0.02;
+    const spawnY = groundY + getPlayerCenterOffset(false) + 0.02;
     const bodyDesc = RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(x, spawnY, z);
     const body = this.world.createRigidBody(bodyDesc);
     const collider = this.world.createCollider(
@@ -186,6 +193,10 @@ export class PhysicsWorld {
         rifle: WEAPONS.rifle.magSize,
         sidearm: WEAPONS.sidearm.magSize
       },
+      reserve: {
+        rifle: WEAPONS.rifle.reserveAmmo,
+        sidearm: WEAPONS.sidearm.reserveAmmo
+      },
       reloadingUntil: 0,
       lastShotAt: 0,
       lastJumpAt: 0,
@@ -198,10 +209,13 @@ export class PhysicsWorld {
 
   public respawnPlayer(player: SimPlayer, x: number, y: number, z: number, yaw: number): void {
     const spawnRay = new RAPIER.Ray({ x, y: 6.5, z }, { x: 0, y: -1, z: 0 });
-    const groundHit = this.world.castRay(spawnRay, 9.0, true);
+    const groundHit = this.world.castRay(spawnRay, 9.0, true, RAPIER.QueryFilterFlags.ONLY_FIXED);
     const groundY = groundHit ? 6.5 - groundHit.timeOfImpact : 3.5;
-    const spawnY = groundY + PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS + 0.02;
+    const spawnY = groundY + getPlayerCenterOffset(false) + 0.02;
 
+    player.collider.setEnabled(true);
+    player.collider.setHalfHeight(PLAYER_STANDING_HALF_HEIGHT);
+    player.body.setTranslation({ x, y: spawnY, z }, true);
     player.body.setNextKinematicTranslation({ x, y: spawnY, z });
     player.vx = 0;
     player.vy = 0;
@@ -214,7 +228,10 @@ export class PhysicsWorld {
     player.hp = MAX_PLAYER_HP;
     player.ammo.rifle = WEAPONS.rifle.magSize;
     player.ammo.sidearm = WEAPONS.sidearm.magSize;
+    player.reserve.rifle = WEAPONS.rifle.reserveAmmo;
+    player.reserve.sidearm = WEAPONS.sidearm.reserveAmmo;
     player.reloadingUntil = 0;
+    player.lastShotAt = 0;
     player.grounded = true;
     player.alive = true;
   }
@@ -227,21 +244,77 @@ export class PhysicsWorld {
     this.players.delete(id);
   }
 
+  /** Standing up is only allowed when the taller capsule has headroom. */
+  private canStandUp(player: SimPlayer, pos: { x: number; y: number; z: number }): boolean {
+    const delta = PLAYER_STANDING_HALF_HEIGHT - PLAYER_CROUCH_HALF_HEIGHT;
+    const standing = new RAPIER.Capsule(PLAYER_STANDING_HALF_HEIGHT, PLAYER_CAPSULE_RADIUS);
+    const candidate = { x: pos.x, y: pos.y + delta + 0.01, z: pos.z };
+    const blocker = this.world.intersectionWithShape(
+      candidate,
+      IDENTITY_ROTATION,
+      standing,
+      undefined,
+      undefined,
+      player.collider,
+      player.body,
+      (col) => {
+        for (const other of this.players.values()) {
+          if (other.collider.handle === col.handle) return false;
+        }
+        return true;
+      }
+    );
+    return blocker === null;
+  }
+
   public applyPlayerInput(player: SimPlayer, input: PlayerInputPacket, dt: number, nowMs: number): void {
     if (!player.alive) return;
 
-    const pos = player.body.translation();
+    let pos = player.body.translation();
 
     player.yaw = input.yaw;
     player.pitch = Math.max(-1.45, Math.min(1.45, input.pitch));
-    player.crouch = input.crouch;
+
+    // Stance changes reshape the real capsule and keep the feet planted while
+    // the body centre moves down/up. Release of Ctrl only stands if clear.
+    if (input.crouch !== player.crouch) {
+      const delta = PLAYER_STANDING_HALF_HEIGHT - PLAYER_CROUCH_HALF_HEIGHT;
+      if (input.crouch) {
+        player.crouch = true;
+        player.collider.setHalfHeight(PLAYER_CROUCH_HALF_HEIGHT);
+        player.body.setTranslation({ x: pos.x, y: pos.y - delta, z: pos.z }, true);
+        pos = player.body.translation();
+      } else if (this.canStandUp(player, pos)) {
+        player.crouch = false;
+        player.collider.setHalfHeight(PLAYER_STANDING_HALF_HEIGHT);
+        player.body.setTranslation({ x: pos.x, y: pos.y + delta, z: pos.z }, true);
+        pos = player.body.translation();
+      }
+    }
+
     player.ads = input.ads && !input.sprint;
-    player.sprint = input.sprint && !input.crouch && !input.ads && (Math.abs(input.moveX) > 0.05 || Math.abs(input.moveZ) > 0.05);
+    player.sprint = input.sprint && !player.crouch && !input.ads && (Math.abs(input.moveX) > 0.05 || Math.abs(input.moveZ) > 0.05);
 
     if (input.weapon !== player.weapon) {
       player.weapon = input.weapon;
+      player.reloadingUntil = 0;
     }
-    player.reloadingUntil = 0;
+
+    // Finish an in-flight reload, then move rounds from reserve into the mag.
+    if (player.reloadingUntil > 0 && nowMs >= player.reloadingUntil) {
+      const cfg = WEAPONS[player.weapon];
+      const needed = cfg.magSize - player.ammo[player.weapon];
+      const loaded = Math.min(needed, player.reserve[player.weapon]);
+      player.ammo[player.weapon] += loaded;
+      player.reserve[player.weapon] -= loaded;
+      player.reloadingUntil = 0;
+    }
+    const cfg = WEAPONS[player.weapon];
+    const isReloading = player.reloadingUntil > nowMs;
+    const wantsReload = input.reload || player.ammo[player.weapon] <= 0;
+    if (!isReloading && wantsReload && player.ammo[player.weapon] < cfg.magSize && player.reserve[player.weapon] > 0) {
+      player.reloadingUntil = nowMs + cfg.reloadMs;
+    }
 
     const len = Math.hypot(input.moveX, input.moveZ);
     const nx = len > 1 ? input.moveX / len : input.moveX;
@@ -282,15 +355,14 @@ export class PhysicsWorld {
       z: player.vz * dt
     });
     const moved = player.controller.computedMovement();
+    constrainSlide(moved, player.vx * dt, player.vz * dt);
     player.grounded = player.controller.computedGrounded();
     player.body.setNextKinematicTranslation({ x: pos.x + moved.x, y: pos.y + moved.y, z: pos.z + moved.z });
   }
 
   public getEyePosition(player: SimPlayer): { x: number; y: number; z: number } {
     const pos = player.body.translation();
-    const feetY = pos.y - (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS);
-    const eyeH = player.crouch ? CROUCH_EYE_HEIGHT : STANDING_EYE_HEIGHT;
-    return { x: pos.x, y: feetY + eyeH, z: pos.z };
+    return { x: pos.x, y: getPlayerEyeY(pos.y, player.crouch), z: pos.z };
   }
 
   public castWeaponRay(
@@ -340,7 +412,7 @@ export class PhysicsWorld {
         continue;
       }
       const cPos = candidate.body.translation();
-      const feetY = cPos.y - (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS);
+      const feetY = getPlayerFeetY(cPos.y, candidate.crouch);
       const headCenterY = feetY + (candidate.crouch ? 1.08 : 1.64);
       const bodyTopY = feetY + (candidate.crouch ? 0.92 : 1.42);
 
@@ -373,7 +445,9 @@ export class PhysicsWorld {
       return { hitPoint };
     }
 
-    const damage = hitZone === 'head' ? cfg.headDamage : cfg.bodyDamage;
+    // Longer shots lose stopping power, so health is chipped rather than
+    // deleted at the same rate across the whole yard.
+    const damage = computeWeaponDamage(weapon, hitZone, bestDist);
     return {
       hitPoint,
       hitPlayerId: hitPlayer.id,

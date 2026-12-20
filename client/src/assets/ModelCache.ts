@@ -1,38 +1,51 @@
 import * as THREE from 'three';
-import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const loader = new GLTFLoader();
 
-class ModelCache {
-  private soldierPromise: Promise<GLTF> | null = null;
-  private riflePromise: Promise<GLTF> | null = null;
-  private sidearmPromise: Promise<GLTF> | null = null;
-
-  public loadSoldier(): Promise<GLTF> {
-    if (!this.soldierPromise) {
-      this.soldierPromise = loader.loadAsync('/assets/models/Soldier.glb');
+// Bake the source hierarchy once. Both views use metres, with the barrel
+// pointing down -Z. Batch by finish, keeping the moving magazine separate.
+async function buildRifle(): Promise<THREE.Group> {
+  const { scene } = await loader.loadAsync('/assets/models/Rifle.glb');
+  const box = new THREE.Box3().setFromObject(scene);
+  const scale = 0.9 / box.getSize(new THREE.Vector3()).z;
+  scene.position.sub(box.getCenter(new THREE.Vector3()));
+  const frame = new THREE.Group();
+  frame.add(scene);
+  frame.rotation.y = Math.PI;
+  frame.scale.setScalar(scale);
+  frame.updateMatrixWorld(true);
+  const rifle = new THREE.Group();
+  const parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  frame.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const geometry = obj.geometry.clone().applyMatrix4(obj.matrixWorld);
+    if (obj.name === 'Mag_Big_Metal_0') {
+      const magazine = new THREE.Mesh(geometry, obj.material);
+      magazine.name = 'magazine';
+      rifle.add(magazine);
+      return;
     }
-    return this.soldierPromise;
+    const geometries = parts.get(obj.material) ?? [];
+    geometries.push(geometry);
+    parts.set(obj.material, geometries);
+  });
+  for (const [material, geometries] of parts) {
+    const merged = mergeGeometries(geometries);
+    if (!merged) throw new Error('Incompatible rifle geometry');
+    rifle.add(new THREE.Mesh(merged, material));
   }
-
-  public loadRifle(): Promise<GLTF> {
-    if (!this.riflePromise) {
-      this.riflePromise = loader.loadAsync('/assets/models/Rifle.glb');
-    }
-    return this.riflePromise;
-  }
-
-  public loadSidearm(): Promise<GLTF> {
-    if (!this.sidearmPromise) {
-      this.sidearmPromise = loader.loadAsync('/assets/models/Sidearm.glb');
-    }
-    return this.sidearmPromise;
-  }
-
-  public cloneSkinned(scene: THREE.Object3D): THREE.Object3D {
-    return SkeletonUtils.clone(scene);
-  }
+  return rifle;
 }
 
-export const modelCache = new ModelCache();
+let pending: Promise<THREE.Group> | undefined;
+
+export const modelCache = {
+  loadRifle(): Promise<THREE.Group> {
+    return (pending ??= buildRifle().catch((err) => {
+      pending = undefined;
+      throw err;
+    }));
+  }
+};

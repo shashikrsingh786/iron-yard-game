@@ -1,18 +1,46 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { FOUNDRY_TARGET_SIZE } from '@wobble/shared';
+import { loadFoundryBuffer } from '../game/mapCollision.js';
 
-interface Tracer {
-  line: THREE.Line;
-  life: number;
-}
+const TRACER_POOL_SIZE = 40;
+const TRACER_LIFE_SEC = 0.075;
 
 export class MapBuilder {
-  private tracers: Tracer[] = [];
+  private readonly positions = new THREE.BufferAttribute(new Float32Array(TRACER_POOL_SIZE * 6), 3);
+  private readonly colors = new THREE.BufferAttribute(new Float32Array(TRACER_POOL_SIZE * 8), 4);
+  private readonly life = new Float32Array(TRACER_POOL_SIZE);
+  private readonly color = new THREE.Color();
+  private readonly tracers: THREE.LineSegments;
+  private tracerCursor = 0;
   private loader = new GLTFLoader();
 
-  constructor(private scene: THREE.Scene) {
-    void this.loadFoundryEnvironment();
+  constructor(
+    private scene: THREE.Scene,
+    private anisotropy = 1
+  ) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', this.positions.setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute('color', this.colors.setUsage(THREE.DynamicDrawUsage));
+    const material = new THREE.LineBasicMaterial({
+      transparent: true,
+      vertexColors: true,
+      depthWrite: false
+    });
+    this.tracers = new THREE.LineSegments(geometry, material);
+    this.tracers.frustumCulled = false;
+    this.tracers.visible = false;
+    this.scene.add(this.tracers);
+    void this.ensureReady().catch((err) => console.warn('Arena preload failed', err));
+  }
+
+  private pending: Promise<void> | null = null;
+
+  public ensureReady(): Promise<void> {
+    return (this.pending ??= this.loadFoundryEnvironment().catch((err) => {
+      this.pending = null;
+      throw err;
+    }));
   }
 
   private createStreamsBannerMaterial(): THREE.MeshBasicMaterial {
@@ -144,10 +172,7 @@ export class MapBuilder {
     const hits = raycaster.intersectObject(mapMesh, true);
     for (const hit of hits) {
       if (!hit.face) continue;
-      const worldNormal = hit.face.normal
-        .clone()
-        .transformDirection(hit.object.matrixWorld)
-        .normalize();
+      const worldNormal = hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize();
       // Only place on vertical-ish walls (not floors or ceilings)
       if (Math.abs(worldNormal.y) > 0.35) continue;
 
@@ -160,71 +185,102 @@ export class MapBuilder {
   }
 
   private async loadFoundryEnvironment(): Promise<void> {
-    try {
-      const gltf = await this.loader.loadAsync('/assets/models/map_foundry.glb');
-      const mapMesh = gltf.scene;
-      mapMesh.scale.set(1, 1, 1);
-      mapMesh.position.set(0, 0, 0);
-      mapMesh.updateMatrixWorld(true);
+    const buf = await loadFoundryBuffer();
+    const gltf = await this.loader.parseAsync(buf.slice(0), '/assets/models/');
+    const mapMesh = gltf.scene;
+    mapMesh.scale.set(1, 1, 1);
+    mapMesh.position.set(0, 0, 0);
+    mapMesh.updateMatrixWorld(true);
 
-      const box = new THREE.Box3().setFromObject(mapMesh);
-      const size = new THREE.Vector3();
-      const center = new THREE.Vector3();
-      box.getSize(size);
-      box.getCenter(center);
+    const box = new THREE.Box3().setFromObject(mapMesh);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
 
-      const scale = FOUNDRY_TARGET_SIZE / Math.max(size.x, size.z, 1);
-      mapMesh.scale.setScalar(scale);
-      mapMesh.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
-      mapMesh.updateMatrixWorld(true);
+    const scale = FOUNDRY_TARGET_SIZE / Math.max(size.x, size.z, 1);
+    mapMesh.scale.setScalar(scale);
+    mapMesh.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+    mapMesh.updateMatrixWorld(true);
 
-      mapMesh.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          const m = child as THREE.Mesh;
-          m.castShadow = false;
-          m.receiveShadow = true;
-          if (Array.isArray(m.material)) {
-            m.material.forEach((mat) => (mat.side = THREE.DoubleSide));
-          } else if (m.material) {
-            m.material.side = THREE.DoubleSide;
-          }
+    mapMesh.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const m = child as THREE.Mesh;
+        m.castShadow = false;
+        m.receiveShadow = true;
+        const materials = Array.isArray(m.material) ? m.material : [m.material];
+        for (const material of materials) {
+          material.side = THREE.DoubleSide;
+          const map = (material as THREE.MeshStandardMaterial).map;
+          if (map) map.anisotropy = this.anisotropy;
         }
-      });
+      }
+    });
 
-      this.scene.add(mapMesh);
+    this.scene.add(mapMesh);
 
+    try {
       // Vertical hanging STREAMS celebration banners on prominent arena walls
       const bannerMat = this.createStreamsBannerMaterial();
-      this.placeSprayOnWall(mapMesh, bannerMat, new THREE.Vector3(-4, 6.2, 16), new THREE.Vector3(1, 0, 0), 2.3, 4.6);
-      this.placeSprayOnWall(mapMesh, bannerMat, new THREE.Vector3(0, 6.2, 10), new THREE.Vector3(0, 0, -1), 2.3, 4.6);
-      this.placeSprayOnWall(mapMesh, bannerMat, new THREE.Vector3(4, 6.2, -14), new THREE.Vector3(-1, 0, 0), 2.3, 4.6);
+      this.placeSprayOnWall(
+        mapMesh,
+        bannerMat,
+        new THREE.Vector3(-4, 6.2, 16),
+        new THREE.Vector3(1, 0, 0),
+        2.3,
+        4.6
+      );
+      this.placeSprayOnWall(
+        mapMesh,
+        bannerMat,
+        new THREE.Vector3(0, 6.2, 10),
+        new THREE.Vector3(0, 0, -1),
+        2.3,
+        4.6
+      );
+      this.placeSprayOnWall(
+        mapMesh,
+        bannerMat,
+        new THREE.Vector3(4, 6.2, -14),
+        new THREE.Vector3(-1, 0, 0),
+        2.3,
+        4.6
+      );
     } catch (err) {
-      console.error('Failed to load Dustline Arena environment:', err);
+      console.error('Unable to decorate arena:', err);
     }
   }
 
-  public spawnTracer(from: [number, number, number], to: [number, number, number], colorHex = 0xfef08a): void {
-    const geo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(...from),
-      new THREE.Vector3(...to)
-    ]);
-    const mat = new THREE.LineBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 });
-    const line = new THREE.Line(geo, mat);
-    this.scene.add(line);
-    this.tracers.push({ line, life: 0.08 });
+  public spawnTracer(
+    from: [number, number, number],
+    to: [number, number, number],
+    colorHex = 0xfef08a
+  ): void {
+    const slot = this.tracerCursor;
+    this.tracerCursor = (slot + 1) % TRACER_POOL_SIZE;
+    this.life[slot] = TRACER_LIFE_SEC;
+    const vertex = slot * 2;
+    this.positions.setXYZ(vertex, ...from);
+    this.positions.setXYZ(vertex + 1, ...to);
+    const c = this.color.setHex(colorHex);
+    this.colors.setXYZW(vertex, c.r, c.g, c.b, 0.26);
+    this.colors.setXYZW(vertex + 1, c.r, c.g, c.b, 0.92);
+    this.positions.needsUpdate = this.colors.needsUpdate = true;
+    this.tracers.visible = true;
   }
 
   public update(dt: number): void {
-    for (let i = this.tracers.length - 1; i >= 0; i--) {
-      const t = this.tracers[i];
-      t.life -= dt;
-      if (t.life <= 0) {
-        this.scene.remove(t.line);
-        t.line.geometry.dispose();
-        this.tracers.splice(i, 1);
-      } else {
-        (t.line.material as THREE.LineBasicMaterial).opacity = t.life / 0.08;
-      }
+    if (!this.tracers.visible) return;
+    let active = false;
+    for (let i = 0; i < this.life.length; i++) {
+      if (this.life[i] <= 0) continue;
+      this.life[i] = Math.max(0, this.life[i] - dt);
+      const fade = this.life[i] / TRACER_LIFE_SEC;
+      this.colors.setW(i * 2, 0.26 * fade);
+      this.colors.setW(i * 2 + 1, 0.92 * fade);
+      if (fade > 0) active = true;
     }
+    this.tracers.visible = active;
+    this.colors.needsUpdate = true;
   }
 }

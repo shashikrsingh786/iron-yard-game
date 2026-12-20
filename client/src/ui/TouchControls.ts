@@ -19,11 +19,20 @@ export interface TouchControlsCallbacks {
   onToggleFullscreen?: () => void;
 }
 
-/**
- * Virtual dual-stick + action-button overlay for touch/mobile devices.
- * Supports multi-touch: simultaneous movement joystick, camera look drag,
- * and fire-while-aiming.
- */
+const svgIcon = (body: string): string =>
+  `<svg class="tc-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+
+const ICONS = {
+  pause: svgIcon('<path d="M8 5v14M16 5v14"/>'),
+  fullscreen: svgIcon('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
+  swap: svgIcon('<path d="M4 8h15M15 4l4 4-4 4"/><path d="M20 16H5M9 12l-4 4 4 4"/>'),
+  reload: svgIcon('<path d="M20 12a8 8 0 1 1-2.35-5.65"/><path d="M20 4v6h-6"/>'),
+  crouch: svgIcon('<circle cx="15" cy="5" r="2" fill="currentColor"/><path d="m12 9-5 5 8 1 3 6M7 14l-3 6h7m1-11 4 2h5"/>'),
+  aim: svgIcon('<circle cx="12" cy="12" r="6.5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>'),
+  jump: svgIcon('<circle cx="14" cy="4" r="1.7" fill="currentColor"/><path d="m5 10 5-2 5 2 5-7M12 9l-3 6-6 4m7-5 7-1 2 5"/>'),
+  fire: svgIcon('<g transform="rotate(38 12 12)" fill="currentColor" stroke="none"><path d="M9 10V7q0-3 3-6 3 3 3 6v3zm-1 1h8v9H8zm0 10h8v2H8z"/><path d="M5 9h1v7H5zm13-4h1v9h-1z"/></g>')
+};
+
 export class TouchControls {
   public readonly state: TouchInputState = {
     moveX: 0,
@@ -44,20 +53,13 @@ export class TouchControls {
   private specGroup: HTMLElement | null = null;
   private btnAds: HTMLElement | null = null;
   private btnCrouch: HTMLElement | null = null;
-  private btnFire: HTMLElement | null = null;
 
   private joyTouchId: number | null = null;
   private joyCenterX = 0;
   private joyCenterY = 0;
 
-  private lookTouchId: number | null = null;
-  private lookLastX = 0;
-  private lookLastY = 0;
-
-  private fireTouchId: number | null = null;
-  private fireLastX = 0;
-  private fireLastY = 0;
-
+  private pointers = new Map<number, { target: HTMLElement; x: number; y: number }>();
+  private travel = 32;
   private visible = false;
   private alive = true;
   private cleanupFns: Array<() => void> = [];
@@ -71,8 +73,8 @@ export class TouchControls {
     root.className = 'touch-controls';
     root.style.display = this.visible ? 'block' : 'none';
     root.innerHTML = `
-      <button type="button" class="tc-btn tc-pause" id="tc-pause" aria-label="Pause">II</button>
-      <button type="button" class="tc-btn tc-fullscreen" id="tc-fullscreen" aria-label="Fullscreen">⛶</button>
+      <button type="button" class="tc-btn tc-pause" id="tc-pause" aria-label="Pause">${ICONS.pause}</button>
+      <button type="button" class="tc-btn tc-fullscreen" id="tc-fullscreen" aria-label="Fullscreen">${ICONS.fullscreen}</button>
 
       <div class="tc-look-zone" id="tc-look-zone"></div>
 
@@ -83,24 +85,25 @@ export class TouchControls {
           </div>
         </div>
 
+        <button type="button" class="tc-btn tc-left-fire" aria-label="Fire with left hand">${ICONS.fire}</button>
         <div class="tc-actions">
-          <button type="button" class="tc-btn tc-swap" id="tc-swap" aria-label="Swap Weapon">
-            <span class="tc-btn-icon">⇄</span><span class="tc-btn-label">SWAP</span>
-          </button>
           <button type="button" class="tc-btn tc-reload" id="tc-reload" aria-label="Reload">
-            <span class="tc-btn-icon">↻</span><span class="tc-btn-label">RELOAD</span>
+            ${ICONS.reload}
           </button>
-          <button type="button" class="tc-btn tc-ads" id="tc-ads" aria-label="Aim Down Sights">
-            <span class="tc-btn-icon">⌖</span><span class="tc-btn-label">AIM</span>
+          <button type="button" class="tc-btn tc-swap" id="tc-swap" aria-label="Swap Weapon">
+            ${ICONS.swap}
           </button>
-          <button type="button" class="tc-btn tc-crouch" id="tc-crouch" aria-label="Crouch">
-            <span class="tc-btn-icon">⬇</span><span class="tc-btn-label">CROUCH</span>
+          <button type="button" class="tc-btn tc-crouch" id="tc-crouch" aria-label="Crouch" aria-pressed="false">
+            ${ICONS.crouch}
+          </button>
+          <button type="button" class="tc-btn tc-ads" id="tc-ads" aria-label="Aim Down Sights" aria-pressed="false">
+            ${ICONS.aim}
           </button>
           <button type="button" class="tc-btn tc-jump" id="tc-jump" aria-label="Jump">
-            <span class="tc-btn-icon">⬆</span><span class="tc-btn-label">JUMP</span>
+            ${ICONS.jump}
           </button>
           <button type="button" class="tc-btn tc-fire" id="tc-fire" aria-label="Fire">
-            <span class="tc-btn-icon">◎</span><span class="tc-btn-label">FIRE</span>
+            ${ICONS.fire}
           </button>
         </div>
       </div>
@@ -121,11 +124,10 @@ export class TouchControls {
     this.specGroup = root.querySelector('#tc-spec-group');
     this.btnAds = root.querySelector('#tc-ads');
     this.btnCrouch = root.querySelector('#tc-crouch');
-    this.btnFire = root.querySelector('#tc-fire');
 
+    if (!document.fullscreenEnabled) root.querySelector('#tc-fullscreen')?.remove();
     this.bindEvents();
     this.syncAliveUi();
-    requestAnimationFrame(() => this.resetBaseToDefault(false));
   }
 
   public unmount(): void {
@@ -147,7 +149,7 @@ export class TouchControls {
   public setAlive(alive: boolean): void {
     if (this.alive === alive) return;
     this.alive = alive;
-    if (!alive) this.resetMovementAndFire();
+    if (!alive) this.reset();
     this.syncAliveUi();
   }
 
@@ -162,79 +164,48 @@ export class TouchControls {
     this.state.crouch = false;
     this.btnAds?.classList.remove('active');
     this.btnCrouch?.classList.remove('active');
+    this.btnAds?.setAttribute('aria-pressed', 'false');
+    this.btnCrouch?.setAttribute('aria-pressed', 'false');
   }
 
   private resetMovementAndFire(): void {
+    for (const { target } of this.pointers.values()) target.classList.remove('pressed');
+    this.pointers.clear();
     this.joyTouchId = null;
-    this.lookTouchId = null;
-    this.fireTouchId = null;
-    this.state.moveX = 0;
-    this.state.moveZ = 0;
-    this.state.sprint = false;
-    this.state.jump = false;
+    this.state.moveX = this.state.moveZ = 0;
+    this.state.sprint = this.state.jump = false;
     if (this.state.fire) {
       this.state.fire = false;
       this.callbacks.onFireEnd();
     }
-    this.btnFire?.classList.remove('active');
-    this.joyZone?.classList.remove('active');
-    if (this.joyKnob) {
-      this.joyKnob.style.transform = 'translate3d(0px, 0px, 0)';
-    }
-    this.resetBaseToDefault(true);
+    this.resetBaseToDefault();
   }
 
-  private baseRadius(): number {
-    return (this.joyBase?.offsetWidth || 118) / 2;
-  }
-
-  /** Max distance the knob can travel while staying fully inside the base. */
-  private maxKnobTravel(): number {
-    const knobRadius = (this.joyKnob?.offsetWidth || 54) / 2;
-    return Math.max(22, this.baseRadius() - knobRadius - 1);
-  }
-
-  private clampCenter(clientX: number, clientY: number): { x: number; y: number } {
-    const rect = this.joyZone?.getBoundingClientRect();
-    if (!rect) return { x: clientX, y: clientY };
-    const r = this.baseRadius();
-    return {
-      x: Math.min(Math.max(clientX, rect.left + r), rect.right - r),
-      y: Math.min(Math.max(clientY, rect.top + r), rect.bottom - r)
-    };
-  }
-
-  private placeBaseAt(clientX: number, clientY: number): void {
-    if (!this.joyZone || !this.joyBase) return;
+  private placeBaseAt(x: number, y: number): void {
+    if (!this.joyZone || !this.joyBase || !this.joyKnob) return;
     const rect = this.joyZone.getBoundingClientRect();
-    const r = this.baseRadius();
-    const { x, y } = this.clampCenter(clientX, clientY);
+    const radius = this.joyBase.offsetWidth / 2;
+    this.travel = Math.max(22, radius - this.joyKnob.offsetWidth / 2);
+    // Keep input relative to the landing point, even at the screen edge.
     this.joyCenterX = x;
     this.joyCenterY = y;
-    this.joyBase.style.transition = 'none';
-    this.joyBase.style.transform =
-      'translate3d(' + (x - rect.left - r).toFixed(1) + 'px, ' + (y - rect.top - r).toFixed(1) + 'px, 0)';
+    this.joyBase.style.left = (x - rect.left) + 'px';
+    this.joyBase.style.top = (y - rect.top) + 'px';
+    this.joyZone.classList.add('active');
   }
 
-  private resetBaseToDefault(animated: boolean): void {
-    if (!this.joyZone || !this.joyBase) return;
-    const rect = this.joyZone.getBoundingClientRect();
-    if (rect.width === 0) return;
-    const r = this.baseRadius();
-    const cx = rect.left + Math.min(r + 18, rect.width * 0.4);
-    const cy = rect.bottom - (r + 20);
-    this.joyCenterX = cx;
-    this.joyCenterY = cy;
-    this.joyBase.style.transition = animated ? 'transform 0.18s ease' : 'none';
-    this.joyBase.style.transform =
-      'translate3d(' + (cx - rect.left - r).toFixed(1) + 'px, ' + (cy - rect.top - r).toFixed(1) + 'px, 0)';
+  private resetBaseToDefault(): void {
+    this.joyZone?.classList.remove('active', 'sprinting');
+    this.joyBase?.style.removeProperty('left');
+    this.joyBase?.style.removeProperty('top');
+    this.joyKnob?.style.removeProperty('transform');
   }
 
   private updateJoystick(clientX: number, clientY: number): void {
     const dx = clientX - this.joyCenterX;
     const dy = clientY - this.joyCenterY;
     const dist = Math.hypot(dx, dy);
-    const maxR = this.maxKnobTravel();
+    const maxR = this.travel;
     const clampedDist = Math.min(dist, maxR);
     const dirX = dist > 0.001 ? dx / dist : 0;
     const dirY = dist > 0.001 ? dy / dist : 0;
@@ -250,211 +221,93 @@ export class TouchControls {
     const raw = Math.min(1, dist / maxR);
     const deadzone = 0.1;
     const adjusted = raw <= deadzone ? 0 : (raw - deadzone) / (1 - deadzone);
-    const magnitude = Math.pow(adjusted, 0.65);
+    // Gentle response curve: precise strafing near centre, full speed at rim.
+    const magnitude = Math.pow(adjusted, 0.82);
 
     this.state.moveX = dirX * magnitude;
     this.state.moveZ = dirY * magnitude;
-    this.state.sprint = raw > 0.9 && dirY < -0.4;
+    const sprinting = !this.state.ads && !this.state.crouch && raw > (this.state.sprint ? 0.72 : 0.94) && dirY < -0.55;
+    this.state.sprint = sprinting;
+    this.joyZone?.classList.toggle('sprinting', sprinting);
   }
 
   private bindEvents(): void {
-    const listen = (
-      el: EventTarget | null,
-      type: string,
-      fn: EventListenerOrEventListenerObject,
-      opts?: AddEventListenerOptions
-    ) => {
-      if (!el) return;
-      el.addEventListener(type, fn, opts);
-      this.cleanupFns.push(() => el.removeEventListener(type, fn, opts));
-    };
-
-    // Movement Joystick
-    listen(
-      this.joyZone,
-      'touchstart',
-      (ev) => {
-        const e = ev as TouchEvent;
-        e.preventDefault();
-        if (this.joyTouchId !== null) return;
-        const touch = e.changedTouches[0];
-        if (!touch || !this.joyZone) return;
-        const rect = this.joyZone.getBoundingClientRect();
-        this.joyCenterX = rect.left + rect.width / 2;
-        this.joyCenterY = rect.top + rect.height / 2;
-        this.joyTouchId = touch.identifier;
-        this.joyZone?.classList.add('active');
-        this.placeBaseAt(touch.clientX, touch.clientY);
-        this.updateJoystick(touch.clientX, touch.clientY);
-      },
-      { passive: false }
-    );
-
-    // Camera Look Zone
-    listen(
-      this.lookZone,
-      'touchstart',
-      (ev) => {
-        const e = ev as TouchEvent;
-        e.preventDefault();
-        if (this.lookTouchId !== null) return;
-        const touch = e.changedTouches[0];
-        if (!touch) return;
-        this.lookTouchId = touch.identifier;
-        this.lookLastX = touch.clientX;
-        this.lookLastY = touch.clientY;
-      },
-      { passive: false }
-    );
-
-    // Fire Button (also allows dragging while firing to track targets)
-    listen(
-      this.btnFire,
-      'touchstart',
-      (ev) => {
-        const e = ev as TouchEvent;
-        e.preventDefault();
-        const touch = e.changedTouches[0];
-        if (touch && this.fireTouchId === null) {
-          this.fireTouchId = touch.identifier;
-          this.fireLastX = touch.clientX;
-          this.fireLastY = touch.clientY;
-        }
+    const root = this.container!;
+    const isFire = (el: HTMLElement) => el.matches('.tc-fire, .tc-left-fire');
+    const down = (e: PointerEvent) => {
+      const target = (e.target as Element).closest<HTMLElement>('button, .tc-joy-zone, .tc-look-zone');
+      if (!target || !this.visible || e.button !== 0) return;
+      e.preventDefault();
+      if ([...this.pointers.values()].some(p => p.target === target)) return;
+      target.setPointerCapture(e.pointerId);
+      this.pointers.set(e.pointerId, { target, x: e.clientX, y: e.clientY });
+      target.classList.add('pressed');
+      if (target === this.joyZone) {
+        this.joyTouchId = e.pointerId;
+        this.placeBaseAt(e.clientX, e.clientY);
+      } else if (isFire(target)) {
         this.state.fire = true;
-        this.btnFire?.classList.add('active');
         this.callbacks.onFireStart();
-      },
-      { passive: false }
-    );
-
-    const onViewportChange = () => {
-      if (this.joyTouchId === null) this.resetBaseToDefault(false);
+      } else if (target === this.btnAds || target === this.btnCrouch) {
+        const key = target === this.btnAds ? 'ads' : 'crouch';
+        this.state[key] = !this.state[key];
+        target.classList.toggle('active', this.state[key]);
+        target.setAttribute('aria-pressed', String(this.state[key]));
+        const stick = this.pointers.get(this.joyTouchId ?? -1);
+        if (stick) this.updateJoystick(stick.x, stick.y);
+      } else if (target.id === 'tc-jump') {
+        this.state.jump = true;
+      } else if (target.id === 'tc-reload') this.callbacks.onReload();
+      else if (target.id === 'tc-swap') this.callbacks.onSwapWeapon();
     };
-    listen(window, 'resize', onViewportChange);
-    listen(window, 'orientationchange', onViewportChange);
 
-    // Global touchmove/touchend/touchcancel so dragging outside button/zone bounds stays smooth
-    listen(
-      window,
-      'touchmove',
-      (ev) => {
-        if (!this.visible) return;
-        const e = ev as TouchEvent;
-        for (let i = 0; i < e.changedTouches.length; i++) {
-          const t = e.changedTouches[i];
-          if (t.identifier === this.joyTouchId) {
-            this.updateJoystick(t.clientX, t.clientY);
-          } else if (t.identifier === this.lookTouchId) {
-            const dx = t.clientX - this.lookLastX;
-            const dy = t.clientY - this.lookLastY;
-            this.lookLastX = t.clientX;
-            this.lookLastY = t.clientY;
-            this.callbacks.onLookDelta(dx, dy);
-          } else if (t.identifier === this.fireTouchId) {
-            const dx = t.clientX - this.fireLastX;
-            const dy = t.clientY - this.fireLastY;
-            this.fireLastX = t.clientX;
-            this.fireLastY = t.clientY;
-            this.callbacks.onLookDelta(dx, dy);
-          }
-        }
-      },
-      { passive: true }
-    );
+    const move = (e: PointerEvent) => {
+      const p = this.pointers.get(e.pointerId);
+      if (!p) return;
+      if (e.pointerId === this.joyTouchId) this.updateJoystick(e.clientX, e.clientY);
+      else if (p.target === this.lookZone || p.target === this.btnAds ||
+               p.target.matches('.tc-fire, .tc-jump, .tc-crouch')) {
+        this.callbacks.onLookDelta(e.clientX - p.x, e.clientY - p.y);
+      }
+      p.x = e.clientX;
+      p.y = e.clientY;
+    };
 
-    const onTouchFinish = (ev: Event) => {
-      const e = ev as TouchEvent;
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        const t = e.changedTouches[i];
-        if (t.identifier === this.joyTouchId) {
-          this.joyTouchId = null;
-          this.state.moveX = 0;
-          this.state.moveZ = 0;
-          this.state.sprint = false;
-          this.joyZone?.classList.remove('active');
-          if (this.joyKnob) {
-            this.joyKnob.style.transform = 'translate3d(0px, 0px, 0)';
-          }
-          this.resetBaseToDefault(true);
-        }
-        if (t.identifier === this.lookTouchId) {
-          this.lookTouchId = null;
-        }
-        if (t.identifier === this.fireTouchId) {
-          this.fireTouchId = null;
-          this.state.fire = false;
-          this.btnFire?.classList.remove('active');
-          this.callbacks.onFireEnd();
-        }
+    const finish = (e: PointerEvent) => {
+      const p = this.pointers.get(e.pointerId);
+      if (!p) return;
+      this.pointers.delete(e.pointerId);
+      p.target.classList.remove('pressed');
+      if (e.pointerId === this.joyTouchId) {
+        this.joyTouchId = null;
+        this.state.moveX = this.state.moveZ = 0;
+        this.state.sprint = false;
+        this.resetBaseToDefault();
+      }
+      if (isFire(p.target) && ![...this.pointers.values()].some(other => isFire(other.target))) {
+        this.state.fire = false;
+        this.callbacks.onFireEnd();
       }
     };
 
-    listen(window, 'touchend', onTouchFinish);
-    listen(window, 'touchcancel', onTouchFinish);
-
-    // Jump (momentary)
-    const btnJump = this.container?.querySelector('#tc-jump') ?? null;
-    listen(
-      btnJump,
-      'touchstart',
-      (e) => {
-        e.preventDefault();
-        this.state.jump = true;
-        btnJump?.classList.add('active');
-      },
-      { passive: false }
+    root.addEventListener('pointerdown', down);
+    root.addEventListener('pointermove', move);
+    root.addEventListener('pointerup', finish);
+    root.addEventListener('pointercancel', finish);
+    root.addEventListener('lostpointercapture', finish);
+    root.addEventListener('contextmenu', e => e.preventDefault());
+    root.querySelector('#tc-pause')?.addEventListener('click', () => this.callbacks.onPause());
+    root.querySelector('#tc-fullscreen')?.addEventListener('click', () => this.callbacks.onToggleFullscreen?.());
+    root.querySelector('#tc-spec-prev')?.addEventListener('click', () => this.callbacks.onSpectate(-1));
+    root.querySelector('#tc-spec-next')?.addEventListener('click', () => this.callbacks.onSpectate(1));
+    const reset = () => this.reset();
+    window.addEventListener('blur', reset);
+    window.addEventListener('orientationchange', reset);
+    document.addEventListener('visibilitychange', reset);
+    this.cleanupFns.push(
+      () => window.removeEventListener('blur', reset),
+      () => window.removeEventListener('orientationchange', reset),
+      () => document.removeEventListener('visibilitychange', reset)
     );
-    const endJump = (e: Event) => {
-      e.preventDefault();
-      this.state.jump = false;
-      btnJump?.classList.remove('active');
-    };
-    listen(btnJump, 'touchend', endJump, { passive: false });
-    listen(btnJump, 'touchcancel', endJump, { passive: false });
-
-    // ADS (toggle)
-    listen(
-      this.btnAds,
-      'touchstart',
-      (e) => {
-        e.preventDefault();
-        this.state.ads = !this.state.ads;
-        this.btnAds?.classList.toggle('active', this.state.ads);
-      },
-      { passive: false }
-    );
-
-    // Crouch (toggle)
-    listen(
-      this.btnCrouch,
-      'touchstart',
-      (e) => {
-        e.preventDefault();
-        this.state.crouch = !this.state.crouch;
-        this.btnCrouch?.classList.toggle('active', this.state.crouch);
-      },
-      { passive: false }
-    );
-
-    // Reload, Swap, Pause, Spectate
-    const bindTap = (selector: string, handler: () => void) => {
-      const el = this.container?.querySelector(selector) ?? null;
-      listen(
-        el,
-        'touchstart',
-        (e) => {
-          e.preventDefault();
-          handler();
-        },
-        { passive: false }
-      );
-    };
-
-    bindTap('#tc-reload', () => this.callbacks.onReload());
-    bindTap('#tc-swap', () => this.callbacks.onSwapWeapon());
-    bindTap('#tc-pause', () => this.callbacks.onPause());
-    bindTap('#tc-fullscreen', () => this.callbacks.onToggleFullscreen?.());
-    bindTap('#tc-spec-prev', () => this.callbacks.onSpectate(-1));
-    bindTap('#tc-spec-next', () => this.callbacks.onSpectate(1));
   }
 }

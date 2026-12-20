@@ -45,6 +45,8 @@ export interface WeaponConfig {
   name: string;
   bodyDamage: number;
   headDamage: number;
+  /** Rounds available in the starting reserve, on top of the loaded magazine. */
+  reserveAmmo: number;
   fireIntervalMs: number;
   automatic: boolean;
   magSize: number;
@@ -56,6 +58,12 @@ export interface WeaponConfig {
   recoilYawMax: number;
   adsRecoilMult: number;
   range: number;
+  /** Damage is at full strength up to this distance (metres). */
+  falloffStart: number;
+  /** Damage reaches its minimum multiplier at this distance (metres). */
+  falloffEnd: number;
+  /** Damage multiplier applied at falloffEnd and beyond. */
+  minDamageMultiplier: number;
 }
 
 export const WEAPONS: Record<WeaponId, WeaponConfig> = {
@@ -64,6 +72,7 @@ export const WEAPONS: Record<WeaponId, WeaponConfig> = {
     name: 'VX-14 Carbine',
     bodyDamage: 16,
     headDamage: 28,
+    reserveAmmo: 180,
     fireIntervalMs: 105,
     automatic: true,
     magSize: 30,
@@ -74,13 +83,17 @@ export const WEAPONS: Record<WeaponId, WeaponConfig> = {
     recoilPitch: 0.012,
     recoilYawMax: 0.0045,
     adsRecoilMult: 0.55,
-    range: 120
+    range: 120,
+    falloffStart: 14,
+    falloffEnd: 55,
+    minDamageMultiplier: 0.4
   },
   sidearm: {
     id: 'sidearm',
     name: 'K9 Pistol',
     bodyDamage: 22,
     headDamage: 38,
+    reserveAmmo: 60,
     fireIntervalMs: 165,
     automatic: false,
     magSize: 12,
@@ -91,9 +104,51 @@ export const WEAPONS: Record<WeaponId, WeaponConfig> = {
     recoilPitch: 0.016,
     recoilYawMax: 0.0035,
     adsRecoilMult: 0.6,
-    range: 90
+    range: 90,
+    falloffStart: 8,
+    falloffEnd: 32,
+    minDamageMultiplier: 0.35
   }
 };
+
+/**
+ * Damage dealt by a weapon at a given distance. Close-range shots deal full
+ * damage; past `falloffStart` the damage tapers linearly down to
+ * `minDamageMultiplier` at `falloffEnd`. Head/body multipliers are preserved.
+ */
+export function computeWeaponDamage(
+  weapon: WeaponId,
+  zone: 'head' | 'body',
+  distance: number
+): number {
+  const cfg = WEAPONS[weapon];
+  const base = zone === 'head' ? cfg.headDamage : cfg.bodyDamage;
+  const dist = Number.isFinite(distance) ? Math.max(0, distance) : 0;
+  const span = Math.max(0.001, cfg.falloffEnd - cfg.falloffStart);
+  const t = Math.max(0, Math.min(1, (dist - cfg.falloffStart) / span));
+  const multiplier = 1 - t * (1 - cfg.minDamageMultiplier);
+  return Math.max(1, Math.round(base * multiplier));
+}
+
+/** Capsule half-height of the player's stance (excluding the end-cap radius). */
+export function getPlayerHalfHeight(crouched: boolean): number {
+  return crouched ? PLAYER_CROUCH_HALF_HEIGHT : PLAYER_STANDING_HALF_HEIGHT;
+}
+
+/** The capsule centre sits this far above the player's feet. */
+export function getPlayerCenterOffset(crouched: boolean): number {
+  return getPlayerHalfHeight(crouched) + PLAYER_CAPSULE_RADIUS;
+}
+
+/** World-space Y of the player's feet from the rigid-body/capsule centre. */
+export function getPlayerFeetY(centerY: number, crouched: boolean): number {
+  return centerY - getPlayerCenterOffset(crouched);
+}
+
+/** World-space Y of the player's eye from the rigid-body/capsule centre. */
+export function getPlayerEyeY(centerY: number, crouched: boolean): number {
+  return getPlayerFeetY(centerY, crouched) + (crouched ? CROUCH_EYE_HEIGHT : STANDING_EYE_HEIGHT);
+}
 
 export const TEAMS = {
   alpha: {

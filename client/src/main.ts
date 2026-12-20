@@ -39,7 +39,7 @@ const net = new NetworkClient({
   },
   onRoundStarted: (room) => {
     ui.setRoomState(room, net.playerId);
-    ui.setScreen('hud');
+    void showMatch(engine.prepareArena());
     engine.startOnlineRound(net.playerId ?? '', net.lobbyId, room.players);
   },
   onSnapshot: (snap) => engine.applySnapshot(snap),
@@ -72,11 +72,30 @@ engine = new GameEngine(canvas, {
   onHitMarker: (headshot) => ui.triggerHitMarker(headshot),
   onTakeDamage: () => ui.triggerTakeDamage(),
   onKillFeed: (ev) => ui.pushKillFeed(ev),
+  onPracticeCountdown: (seconds) => {
+    if (seconds > 0) ui.updateIntermissionTick(seconds);
+    else ui.setScreen('hud');
+  },
   onRoundBanner: (p) => ui.showIntermission(p),
   onPauseToggle: () => ui.togglePause(),
   onInputModeChange: (isTouch) => ui?.setTouchMode(isTouch)
 });
 engine.attachNetwork(net);
+
+async function showMatch(ready: Promise<void>): Promise<void> {
+  ui.setScreen('loading');
+  try {
+    await ready;
+    ui.finishLoading();
+  } catch (err) {
+    console.error('Match preparation failed', err);
+    if (ui.roomState) net.leaveRoom();
+    engine.returnToMenu();
+    ui.roomState = null;
+    ui.setScreen('menu');
+    ui.setError('Arena unavailable. Check your connection and try again.');
+  }
+}
 
 function restoreJoinedRoom(res: RoomJoinedResponse): void {
   if (!res.ok || !res.room || !res.playerId) return;
@@ -87,7 +106,7 @@ function restoreJoinedRoom(res: RoomJoinedResponse): void {
   ui.setRoomState(res.room, res.playerId);
 
   if (res.room.phase === 'playing' && me) {
-    ui.setScreen('hud');
+    void showMatch(engine.prepareArena());
     engine.startOnlineRound(res.playerId, me.lobbyId, res.room.players);
   } else {
     // countdown and lobby render normally; intermission/match-end fall back to lobby.
@@ -133,8 +152,7 @@ ui = new UIManager(
   {
     onPlayPractice: async (name) => {
       saveCallsign(name);
-      ui.setScreen('hud');
-      await engine.startPractice(name);
+      await showMatch(engine.startPractice(name));
     },
     onCreateRoom: async (name) => {
       const res = await net.createRoom(name);

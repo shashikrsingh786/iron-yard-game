@@ -1,10 +1,7 @@
 import * as THREE from 'three';
 import {
-  CROUCH_EYE_HEIGHT,
-  PLAYER_CAPSULE_RADIUS,
-  PLAYER_STANDING_HALF_HEIGHT,
-  STANDING_EYE_HEIGHT,
   WEAPONS,
+  getPlayerEyeY,
   type IntermissionPayload,
   type KillFeedEvent,
   type LobbyPlayerInfo,
@@ -20,17 +17,35 @@ import { FPSWeaponViewmodel } from '../player/FPSWeaponViewmodel.js';
 import { PlayerEntity } from '../player/PlayerEntity.js';
 import { AudioManager } from './AudioManager.js';
 import { FPSCameraController } from './Camera.js';
-import { detectTouchDevice, subscribeInputModeChange } from './device.js';
+import {
+  detectTouchDevice,
+  isConstrainedMobileDevice,
+  MobileResolution,
+  subscribeInputModeChange
+} from './device.js';
+import { playerHit } from './mapCollision.js';
 import { LocalSandbox } from './LocalSandbox.js';
 import { OnlinePredictor } from './OnlinePredictor.js';
 import { WorldEnvironment } from './World.js';
 import type { TouchInputState } from '../ui/TouchControls.js';
+import type { DamageArcData } from '../ui/UIManager.js';
+
+interface ActiveDamageHit {
+  origin: [number, number, number];
+  createdAt: number;
+  damage: number;
+  headshot: boolean;
+}
+
+const DAMAGE_ARC_DURATION_MS = 1150;
+const DAMAGE_ARC_MAX_ITEMS = 6;
 
 export interface GameHudCallbacks {
   onHudUpdate: (data: {
     hp: number;
     weapon: WeaponId;
     ammo: number;
+    reserveAmmo: number;
     magSize: number;
     reloading: boolean;
     ads: boolean;
@@ -46,11 +61,14 @@ export interface GameHudCallbacks {
     respawnRemainingSec: number;
     spectatingName: string | null;
     touchMode: boolean;
+    crouching?: boolean;
+    damageArcs?: DamageArcData[];
   }) => void;
   onHitMarker: (headshot: boolean) => void;
   onTakeDamage: () => void;
   onKillFeed: (event: KillFeedEvent) => void;
   onRoundBanner: (payload: IntermissionPayload) => void;
+  onPracticeCountdown: (seconds: number) => void;
   onPauseToggle: () => void;
   onInputModeChange?: (isTouch: boolean) => void;
 }
@@ -62,7 +80,7 @@ export class GameEngine {
   private camCtrl: FPSCameraController;
   private worldEnv: WorldEnvironment;
   private map: MapBuilder;
-  private viewmodel = new FPSWeaponViewmodel();
+  private viewmodel: FPSWeaponViewmodel;
   public readonly audio = new AudioManager();
 
   private entities = new Map<string, PlayerEntity>();
@@ -73,6 +91,7 @@ export class GameEngine {
   private mode: 'menu' | 'practice' | 'online' = 'menu';
 
   private keys = new Set<string>();
+  private crouchToggled = false;
   private mouseFire = false;
   private mouseAds = false;
   private touchMode = detectTouchDevice();
@@ -91,14 +110,18 @@ export class GameEngine {
   private localAlive = true;
   private localRespawnSec = 0;
   private localHp = 150;
-  private localAmmo = 30;
+  private localAmmo = WEAPONS.rifle.magSize;
+  private localReserveAmmo = WEAPONS.rifle.reserveAmmo;
   private localReloading = false;
   private reloadQueued = false;
   private localEye = new THREE.Vector3(-34, 1.62, 0);
   private serverEye = new THREE.Vector3(-34, 1.62, 0);
   private spectateIdx = 0;
 
-  private lastShotAt = 0;
+  private readonly muzzle = new THREE.Vector3();
+  private nextShotAt = 0;
+  private bufferedUntil = 0;
+  private lastShotAt = -Infinity;
   private shotBurstCount = 0;
   private inputSeq = 0;
   private lastInputSentAt = 0;
@@ -110,33 +133,55 @@ export class GameEngine {
   private netClient: NetworkClient | null = null;
   private cleanupListeners: Array<() => void> = [];
 
-  private renderPixelRatio = Math.min(
-    window.devicePixelRatio,
-    detectTouchDevice() ? 1.0 : 1.25
-  );
+  private readonly lowEndMobile = isConstrainedMobileDevice();
+  private readonly mobileResolution = new MobileResolution(this.lowEndMobile);
+  private renderPixelRatio = this.touchMode
+    ? this.mobileResolution.resize(window.innerWidth, window.innerHeight, window.devicePixelRatio)
+    : Math.min(window.devicePixelRatio, 1.25);
   private frameMsAvg = 16.7;
   private lastQualityCheckAt = 0;
+  private lastHudUpdateAt = 0;
+  private damageHits: ActiveDamageHit[] = [];
+  private lastConfirmedDamageAt = 0;
+  private crosshairSpread = 9;
+  private crosshairBloom = 0;
+  private readonly tmpAimDir = new THREE.Vector3();
 
   constructor(
     private canvas: HTMLCanvasElement,
     private hud: GameHudCallbacks
   ) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: !this.touchMode,
+      alpha: false,
+      stencil: false,
+      powerPreference: 'high-performance'
+    });
     this.renderer.setPixelRatio(this.renderPixelRatio);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    // Shadow maps are by far the biggest mobile GPU cost here; phone profile
+    // uses clean direct lighting instead of a second geometry pass.
+    this.renderer.shadowMap.enabled = !this.touchMode;
+    if (!this.touchMode) this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
 
-    this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.08, 350);
+    this.viewmodel = new FPSWeaponViewmodel(this.renderer);
+    this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.022, 350);
     this.camera.add(this.viewmodel.root);
     this.scene.add(this.camera);
 
     this.camCtrl = new FPSCameraController(this.camera);
     this.setupOutdoorLighting();
     this.worldEnv = new WorldEnvironment(this.scene);
-    this.map = new MapBuilder(this.scene);
+    const anisotropy = this.lowEndMobile ? 1 : this.touchMode ? 2 : 4;
+    this.map = new MapBuilder(
+      this.scene,
+      Math.min(anisotropy, this.renderer.capabilities.getMaxAnisotropy())
+    );
+
+    void this.viewmodel.prepare().catch((err) => console.warn('Rifle preload failed', err));
 
     this.bindEvents();
     this.loop();
@@ -146,20 +191,22 @@ export class GameEngine {
     const hemi = new THREE.HemisphereLight(0xdbeafe, 0x475569, 0.95);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfffbeb, 1.6);
+    const sun = new THREE.DirectionalLight(0xfffbeb, this.touchMode ? 1.75 : 1.6);
     sun.position.set(28, 42, -24);
-    sun.castShadow = true;
-    const shadowSize = detectTouchDevice() ? 512 : 1024;
-    sun.shadow.mapSize.width = shadowSize;
-    sun.shadow.mapSize.height = shadowSize;
-    sun.shadow.camera.near = 5;
-    sun.shadow.camera.far = 120;
-    const d = 44;
-    sun.shadow.camera.left = -d;
-    sun.shadow.camera.right = d;
-    sun.shadow.camera.top = d;
-    sun.shadow.camera.bottom = -d;
-    sun.shadow.bias = -0.0005;
+    sun.castShadow = !this.touchMode;
+    if (!this.touchMode) {
+      const shadowSize = 1024;
+      sun.shadow.mapSize.width = shadowSize;
+      sun.shadow.mapSize.height = shadowSize;
+      sun.shadow.camera.near = 5;
+      sun.shadow.camera.far = 120;
+      const d = 44;
+      sun.shadow.camera.left = -d;
+      sun.shadow.camera.right = d;
+      sun.shadow.camera.top = d;
+      sun.shadow.camera.bottom = -d;
+      sun.shadow.bias = -0.0005;
+    }
     this.scene.add(sun);
   }
 
@@ -167,6 +214,15 @@ export class GameEngine {
     const onResize = () => {
       this.camera.aspect = window.innerWidth / window.innerHeight;
       this.camera.updateProjectionMatrix();
+      if (this.touchMode) {
+        this.renderPixelRatio = this.mobileResolution.resize(
+          window.innerWidth,
+          window.innerHeight,
+          window.devicePixelRatio,
+          this.renderPixelRatio
+        );
+        this.renderer.setPixelRatio(this.renderPixelRatio);
+      }
       this.renderer.setSize(window.innerWidth, window.innerHeight);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -174,6 +230,7 @@ export class GameEngine {
         if (document.pointerLockElement === this.canvas) document.exitPointerLock();
         this.hud.onPauseToggle();
       }
+      if (e.repeat) return;
       if (e.code === 'Digit1') this.switchWeapon('rifle');
       if (e.code === 'Digit2') this.switchWeapon('sidearm');
       if (e.code === 'KeyQ') {
@@ -181,6 +238,21 @@ export class GameEngine {
         else this.switchWeapon(this.weapon === 'rifle' ? 'sidearm' : 'rifle');
       }
       if (e.code === 'KeyE' && !this.localAlive) this.cycleSpectator(1);
+      if (
+        this.mode !== 'menu' &&
+        (e.code === 'Space' || e.code === 'ControlLeft' || e.code === 'ControlRight')
+      ) {
+        e.preventDefault();
+      }
+      if (
+        !e.repeat &&
+        this.mode !== 'menu' &&
+        !this.touchMode &&
+        this.localAlive &&
+        (e.code === 'ControlLeft' || e.code === 'ControlRight')
+      ) {
+        this.crouchToggled = !this.crouchToggled;
+      }
       this.keys.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
@@ -188,7 +260,7 @@ export class GameEngine {
       if (this.mode === 'menu' || this.touchMode) return;
       if (e.button === 0) {
         this.mouseFire = true;
-        if (!WEAPONS[this.weapon].automatic) this.tryShoot();
+        if (document.pointerLockElement === this.canvas) this.bufferedUntil = performance.now() + 85;
       }
       if (e.button === 2) this.mouseAds = true;
     };
@@ -210,12 +282,26 @@ export class GameEngine {
       }
     };
     const onPointerDown = () => this.audio.unlock();
+    // Releasing Ctrl/click outside the window (or alt-tabbing mid-crouch) must
+    // not leave the player stuck crouched or firing.
+    const clearHeldInputs = () => {
+      this.bufferedUntil = 0;
+      this.keys.clear();
+      this.mouseFire = false;
+      this.mouseAds = false;
+      this.shotBurstCount = 0;
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) clearHeldInputs();
+    };
 
     window.addEventListener('resize', onResize);
     window.addEventListener('orientationchange', onResize);
     document.addEventListener('fullscreenchange', onResize);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', clearHeldInputs);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('touchstart', onFirstTouch, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
     this.canvas.addEventListener('mousedown', onMouseDown);
@@ -234,6 +320,8 @@ export class GameEngine {
       () => document.removeEventListener('fullscreenchange', onResize),
       () => window.removeEventListener('keydown', onKeyDown),
       () => window.removeEventListener('keyup', onKeyUp),
+      () => window.removeEventListener('blur', clearHeldInputs),
+      () => document.removeEventListener('visibilitychange', onVisibilityChange),
       () => window.removeEventListener('touchstart', onFirstTouch),
       () => window.removeEventListener('pointerdown', onPointerDown),
       () => this.canvas.removeEventListener('mousedown', onMouseDown),
@@ -247,6 +335,10 @@ export class GameEngine {
   private setTouchMode(isTouch: boolean): void {
     if (this.touchMode === isTouch) return;
     this.touchMode = isTouch;
+    this.renderPixelRatio = isTouch
+      ? this.mobileResolution.resize(window.innerWidth, window.innerHeight, window.devicePixelRatio)
+      : Math.min(window.devicePixelRatio, 1.25);
+    this.renderer.setPixelRatio(this.renderPixelRatio);
     if (isTouch && document.pointerLockElement === this.canvas) {
       document.exitPointerLock();
     }
@@ -282,7 +374,9 @@ export class GameEngine {
           lock?: (value: string) => Promise<void>;
         };
         void orientation.lock?.('landscape')?.catch(() => {});
-      } catch {}
+      } catch {
+        // Orientation lock unsupported — landscape CSS still applies.
+      }
     };
     if (!document.fullscreenElement && root.requestFullscreen) {
       try {
@@ -293,9 +387,13 @@ export class GameEngine {
               Promise.resolve(root.requestFullscreen?.())
                 .then(lockLandscape)
                 .catch(() => {});
-            } catch {}
+            } catch {
+              // ignore
+            }
           });
-      } catch {}
+      } catch {
+        // ignore unsupported browsers
+      }
     } else {
       lockLandscape();
     }
@@ -303,17 +401,16 @@ export class GameEngine {
 
   public applyTouchLook(dx: number, dy: number): void {
     if (this.mode === 'menu' || !this.localAlive) return;
-    // Slightly higher base sensitivity for touch drag compared to raw mouse movement
-    const adsScale = this.isAdsActive() ? 0.65 : 1.0;
-    this.camCtrl.applyLookDelta(dx, dy, 0.0042 * adsScale);
+    // Normalize a swipe by the short edge so rotation feels similar on tablets.
+    const edge = Math.min(window.innerHeight, window.innerWidth);
+    const sensitivity = 2.1 / THREE.MathUtils.clamp(edge, 320, 560);
+    this.camCtrl.applyLookDelta(dx, dy * 0.86, sensitivity * (this.isAdsActive() ? 0.58 : 1));
   }
 
   public triggerTouchFireStart(): void {
     if (this.mode === 'menu') return;
     this.audio.unlock();
-    if (!WEAPONS[this.weapon].automatic) {
-      this.tryShoot();
-    }
+    this.bufferedUntil = performance.now() + 85;
   }
 
   public triggerTouchFireEnd(): void {
@@ -333,7 +430,10 @@ export class GameEngine {
   }
 
   private switchWeapon(w: WeaponId): void {
-    if (this.weapon === w) return;
+    if (this.mode === 'menu' || !this.localAlive || this.weapon === w) return;
+    this.bufferedUntil = this.shotBurstCount = 0;
+    this.audio.stopReload();
+    this.localReloading = false;
     this.weapon = w;
     this.viewmodel.setWeapon(w);
   }
@@ -346,20 +446,38 @@ export class GameEngine {
     this.camCtrl.sensitivity = sens;
   }
 
+  public async prepareArena(): Promise<void> {
+    this.audio.unlock();
+    await Promise.all([this.map.ensureReady(), this.viewmodel.prepare()]);
+  }
+
+  private practiceName = 'You';
+
   public async startPractice(name: string): Promise<void> {
     this.enterImmersiveMode();
+    this.practiceName = name;
+    const [players] = await Promise.all([this.sandbox.init(name), this.prepareArena()]);
+    this.spawnPractice(players);
+  }
+
+  private spawnPractice(players: LobbyPlayerInfo[]): void {
     this.clearEntities();
     this.localPlayerId = 'local';
     this.localAlive = true;
     this.localHp = 150;
+    this.localAmmo = WEAPONS.rifle.magSize;
+    this.localReserveAmmo = WEAPONS.rifle.reserveAmmo;
+    this.localReloading = false;
+    this.reloadQueued = false;
     this.weapon = 'rifle';
+    this.crouchToggled = false;
+    this.nextShotAt = this.bufferedUntil = this.shotBurstCount = 0;
     this.viewmodel.setWeapon('rifle');
     this.camCtrl.resetEyeSmoothing();
     this.lastSnapshot = null;
     this.predictorToken += 1;
     this.predictorReady = false;
     this.predictor.reset();
-    const players = await this.sandbox.init(name);
     for (const p of players) {
       if (p.id === this.localPlayerId) continue;
       const ent = new PlayerEntity(p.id, p.name, p.team);
@@ -380,7 +498,13 @@ export class GameEngine {
     this.localAlive = true;
     this.localRespawnSec = 0;
     this.localHp = 150;
+    this.localAmmo = WEAPONS.rifle.magSize;
+    this.localReserveAmmo = WEAPONS.rifle.reserveAmmo;
+    this.localReloading = false;
+    this.reloadQueued = false;
     this.weapon = 'rifle';
+    this.crouchToggled = false;
+    this.nextShotAt = this.bufferedUntil = this.shotBurstCount = 0;
     this.viewmodel.setWeapon('rifle');
     this.camCtrl.resetEyeSmoothing();
     this.lastSnapshot = null;
@@ -400,6 +524,7 @@ export class GameEngine {
       this.scene.add(ent.model.root);
       this.entities.set(p.id, ent);
     }
+    this.predictor.reset();
     this.mode = 'online';
     this.enterImmersiveMode();
 
@@ -418,14 +543,12 @@ export class GameEngine {
       const eye = localSnapshot
         ? {
             x: localSnapshot.x,
-            y:
-              localSnapshot.y -
-              (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS) +
-              (crouch ? CROUCH_EYE_HEIGHT : STANDING_EYE_HEIGHT),
+            y: getPlayerEyeY(localSnapshot.y, crouch),
             z: localSnapshot.z
           }
         : this.serverEye;
 
+      if (this.lastSnapshot) this.predictor.syncPlayers(this.lastSnapshot.players, this.localPlayerId);
       this.predictor.snapToEye(eye.x, eye.y, eye.z, crouch);
       this.localEye.copy(eye);
       this.predictorReady = true;
@@ -437,6 +560,7 @@ export class GameEngine {
 
   public returnToMenu(): void {
     this.mode = 'menu';
+    this.crouchToggled = false;
     this.viewmodel.root.visible = false;
     this.clearEntities();
     this.lastSnapshot = null;
@@ -447,33 +571,45 @@ export class GameEngine {
   }
 
   public applySnapshot(snap: WorldSnapshot): void {
+    const first = !this.lastSnapshot;
     this.lastSnapshot = snap;
+    if (this.predictorReady) this.predictor.syncPlayers(snap.players, this.localPlayerId);
     const receivedAt = performance.now();
     for (const ps of snap.players) {
       if (ps.id === this.localPlayerId) {
         if (ps.hp < this.localHp) {
-          this.audio.playTakeDamage();
+          // Only trigger fallback thump if handleShotConfirmed didn't already fire directional feedback.
+          if (performance.now() - this.lastConfirmedDamageAt > 180) {
+            this.audio.playTakeDamage(false);
+          }
           this.hud.onTakeDamage();
         }
         const wasAlive = this.localAlive;
+        if (!wasAlive && ps.alive) {
+          this.damageHits = [];
+          this.crouchToggled = false;
+        }
         this.localHp = ps.hp;
         this.localAmmo = ps.ammo;
-        this.localReloading = ps.reloading;
+        this.localReserveAmmo = ps.reserveAmmo;
+        const reloading = ps.alive && ps.reloading && ps.weapon === this.weapon;
+        if (reloading !== this.localReloading) {
+          if (reloading) this.audio.playReload(WEAPONS[ps.weapon].reloadMs);
+          else this.audio.stopReload();
+          this.localReloading = reloading;
+        }
         this.localAlive = ps.alive;
         this.localRespawnSec = ps.respawnRemainingSec;
-        const feetY = ps.y - (PLAYER_STANDING_HALF_HEIGHT + PLAYER_CAPSULE_RADIUS);
-        const eyeY = feetY + (ps.crouch ? CROUCH_EYE_HEIGHT : STANDING_EYE_HEIGHT);
+        const eyeY = getPlayerEyeY(ps.y, ps.crouch);
         this.serverEye.set(ps.x, eyeY, ps.z);
-        if (this.predictorReady) {
-          if (!wasAlive && ps.alive) {
-            // Respawn teleports the player; snap immediately.
-            this.predictor.snapToEye(this.serverEye.x, this.serverEye.y, this.serverEye.z, ps.crouch);
-            this.localEye.copy(this.serverEye);
-          } else {
-            this.predictor.reconcile(this.serverEye, ps.crouch);
-          }
-        } else if (this.localEye.distanceToSquared(this.serverEye) > 9) {
+        if (first || (!wasAlive && ps.alive)) {
+          this.camCtrl.resetEyeSmoothing();
           this.localEye.copy(this.serverEye);
+          if (this.predictorReady) {
+            this.predictor.snapToEye(ps.x, eyeY, ps.z, ps.crouch);
+          }
+        } else if (this.predictorReady && ps.alive) {
+          this.predictor.reconcile(ps);
         }
         continue;
       }
@@ -482,11 +618,86 @@ export class GameEngine {
     }
   }
 
-  public handleShotConfirmed(shot: ShotConfirmedEvent): void {
-    if (shot.shooterId !== this.localPlayerId) {
-      this.audio.playShot(shot.weapon === 'rifle');
+  private getListenerState() {
+    return {
+      x: this.localEye.x,
+      y: this.localEye.y,
+      z: this.localEye.z,
+      yaw: this.camCtrl.yaw
+    };
+  }
+
+  private getRelativeAngleRad(origin: [number, number, number]): number {
+    const dx = origin[0] - this.localEye.x;
+    const dz = origin[2] - this.localEye.z;
+    // Camera forward = (-sin(yaw), -cos(yaw)), right = (cos(yaw), -sin(yaw))
+    const sinY = Math.sin(this.camCtrl.yaw);
+    const cosY = Math.cos(this.camCtrl.yaw);
+    const forwardDot = -dx * sinY - dz * cosY;
+    const rightDot = dx * cosY - dz * sinY;
+    return Math.atan2(rightDot, forwardDot);
+  }
+
+  private recordDamageHit(origin: [number, number, number], damage: number, headshot: boolean): void {
+    const now = performance.now();
+    const angle = this.getRelativeAngleRad(origin);
+    // Merge rapid hits coming from the same direction into one pulsing, thicker arc.
+    for (let i = this.damageHits.length - 1; i >= 0; i--) {
+      const existing = this.damageHits[i];
+      if (now - existing.createdAt > DAMAGE_ARC_DURATION_MS) continue;
+      let diff = Math.abs(angle - this.getRelativeAngleRad(existing.origin));
+      if (diff > Math.PI) diff = 2 * Math.PI - diff;
+      if (diff < 0.32) {
+        existing.origin = origin;
+        existing.createdAt = now;
+        existing.damage = Math.min(90, existing.damage * 0.55 + damage);
+        existing.headshot = existing.headshot || headshot;
+        return;
+      }
     }
-    this.map.spawnTracer(shot.origin, shot.hitPoint, shot.hitPlayerId ? 0xf87171 : 0xfef08a);
+    this.damageHits.push({ origin, createdAt: now, damage, headshot });
+    if (this.damageHits.length > DAMAGE_ARC_MAX_ITEMS) {
+      this.damageHits.shift();
+    }
+  }
+
+  private computeDamageArcs(now: number): DamageArcData[] {
+    if (this.damageHits.length === 0) return [];
+    const out: DamageArcData[] = [];
+    for (let i = this.damageHits.length - 1; i >= 0; i--) {
+      const hit = this.damageHits[i];
+      const age = now - hit.createdAt;
+      if (age >= DAMAGE_ARC_DURATION_MS) {
+        this.damageHits.splice(i, 1);
+        continue;
+      }
+      const t = age / DAMAGE_ARC_DURATION_MS;
+      // Hold strong for the first 30% so direction reads instantly, then ease out cleanly.
+      const alpha = t < 0.3 ? 1 : Math.pow(1 - (t - 0.3) / 0.7, 1.5);
+      const intensity = Math.max(0.15, Math.min(1, hit.damage / 45 + (hit.headshot ? 0.35 : 0)));
+      const angleDeg = (this.getRelativeAngleRad(hit.origin) * 180) / Math.PI;
+      out.push({ angleDeg, alpha, intensity, headshot: hit.headshot });
+    }
+    return out;
+  }
+
+  public handleShotConfirmed(shot: ShotConfirmedEvent): void {
+    const listener = this.getListenerState();
+    if (shot.shooterId !== this.localPlayerId) {
+      this.audio.playShot(shot.weapon === 'rifle', shot.origin, listener);
+    }
+    const remote = this.entities.get(shot.shooterId);
+    remote?.triggerFire();
+    const from = this.muzzle;
+    if (shot.shooterId === this.localPlayerId && this.localAlive) this.viewmodel.getMuzzle(from);
+    else if (remote?.model.root.visible && remote.weapon === shot.weapon)
+      remote.model.grip.muzzle.getWorldPosition(from);
+    else from.fromArray(shot.origin);
+    this.map.spawnTracer(
+      [from.x, from.y, from.z],
+      shot.hitPoint,
+      shot.hitPlayerId ? 0xf87171 : 0xfef08a
+    );
     this.worldEnv.spawnImpact(
       shot.hitPoint[0],
       shot.hitPoint[1],
@@ -504,6 +715,24 @@ export class GameEngine {
       const isHead = shot.hitZone === 'head';
       this.audio.playHitMarker(isHead);
       this.hud.onHitMarker(isHead);
+    } else if (shot.hitPlayerId === this.localPlayerId && shot.shooterId !== this.localPlayerId) {
+      const isHead = shot.hitZone === 'head';
+      const dmg = shot.damage ?? 22;
+      this.lastConfirmedDamageAt = performance.now();
+      this.recordDamageHit(shot.origin, dmg, isHead);
+      this.audio.playTakeDamage(isHead, shot.origin, listener);
+      this.hud.onTakeDamage();
+
+      // Subtle directional screen-punch away from attacker.
+      const rel = this.getRelativeAngleRad(shot.origin);
+      const sev = Math.min(1.4, dmg / 26 + (isHead ? 0.4 : 0));
+      const sinR = Math.sin(rel);
+      const cosR = Math.cos(rel);
+      this.camCtrl.addDamagePunch(
+        (isHead ? 0.022 : 0.011) * sev - cosR * 0.008 * sev,
+        -sinR * 0.016 * sev,
+        -sinR * 0.024 * sev
+      );
     }
 
     if (this.mode === 'practice' && shot.eliminated && shot.victimName && shot.killerName) {
@@ -521,28 +750,56 @@ export class GameEngine {
     }
   }
 
-  private tryShoot(): void {
+  private isCrouching(): boolean {
+    return this.touchMode ? this.touchInput.crouch : this.crouchToggled;
+  }
+
+  private updateTrigger(now: number, speed: number, equipped?: WeaponId): void {
+    const cfg = WEAPONS[this.weapon];
+    const held = this.mouseFire || (this.touchMode && this.touchInput.fire);
+    if (!(held && cfg.automatic) && now > this.bufferedUntil) return;
     if (!this.localAlive) return;
     if (!this.touchMode && document.pointerLockElement !== this.canvas) return;
-    const now = performance.now();
-    const cfg = WEAPONS[this.weapon];
-    if (now - this.lastShotAt < cfg.fireIntervalMs) return;
+    if (this.localReloading || equipped !== this.weapon) return;
+    if (this.localAmmo <= 0) {
+      // Empty magazine: start a reload instead of firing ghost bullets.
+      if (this.localReserveAmmo > 0) this.reloadQueued = true;
+      return;
+    }
+    // Preserve cadence across render rates without firing a backlog after stalls.
+    if (now < this.nextShotAt || now - this.lastShotAt < cfg.fireIntervalMs * 0.91) return;
+    const interval = cfg.fireIntervalMs;
+    const late =
+      cfg.automatic && this.shotBurstCount && now - this.lastShotAt < interval * 1.5
+        ? Math.min(interval * 0.18, now - this.nextShotAt)
+        : 0;
+    this.nextShotAt = now + interval - late;
+    this.bufferedUntil = 0;
     this.lastShotAt = now;
     this.shotBurstCount += 1;
 
     const ads = this.isAdsActive();
-    const sprinting = (this.keys.has('ShiftLeft') || this.touchInput.sprint) && !ads;
-    const spread = sprinting ? cfg.sprintSpread : ads ? cfg.adsSpread : cfg.hipSpread;
+    const sprinting = speed > 6.4 && !ads && !this.isCrouching();
+    // Toggle crouch keeps the weapon tighter while moving, even when firing.
+    const crouching = this.isCrouching();
+    const stanceSpread = crouching && !sprinting ? 0.72 : 1;
+    const spread = (sprinting ? cfg.sprintSpread : ads ? cfg.adsSpread : cfg.hipSpread) * stanceSpread;
 
-    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
-    dir.x += (Math.random() - 0.5) * spread;
-    dir.y += (Math.random() - 0.5) * spread;
-    dir.z += (Math.random() - 0.5) * spread;
-    dir.normalize();
+    // Uniform disc in camera space keeps the cone symmetric at every view angle.
+    const radius = Math.sqrt(Math.random()) * spread * 0.5;
+    const angle = Math.random() * 2 * Math.PI;
+    const dir = this.tmpAimDir
+      .set(Math.cos(angle) * radius, Math.sin(angle) * radius, -1)
+      .normalize()
+      .applyQuaternion(this.camera.quaternion);
 
     const mult = ads ? cfg.adsRecoilMult : 1.0;
     const yawDir = Math.sin(this.shotBurstCount * 0.7) * cfg.recoilYawMax * mult;
     this.camCtrl.addRecoil(cfg.recoilPitch * mult, yawDir);
+    this.crosshairBloom = Math.min(
+      18,
+      this.crosshairBloom + (this.weapon === 'rifle' ? 4.2 : 5.5) * (ads ? 0.45 : 1)
+    );
     this.viewmodel.triggerFire();
     this.audio.playShot(this.weapon === 'rifle');
 
@@ -598,10 +855,7 @@ export class GameEngine {
           this.keys.has('ShiftRight') ||
           (this.touchMode && this.touchInput.sprint)) &&
         !ads,
-      crouch:
-        this.keys.has('ControlLeft') ||
-        this.keys.has('ControlRight') ||
-        (this.touchMode && this.touchInput.crouch),
+      crouch: this.isCrouching(),
       ads,
       weapon: this.weapon,
       reload: this.reloadQueued || this.keys.has('KeyR')
@@ -614,77 +868,64 @@ export class GameEngine {
     this.spectateIdx = (this.spectateIdx + dir + alive.length) % alive.length;
   }
 
-  private checkOnlineAimAtEnemy(): boolean {
-    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
-    const ox = this.camera.position.x;
-    const oy = this.camera.position.y;
-    const oz = this.camera.position.z;
-    const localEnt = this.lastSnapshot?.players.find((p) => p.id === this.localPlayerId);
-    const myTeam = localEnt?.team ?? 'alpha';
-
+  private checkAimAtEnemy(): boolean {
+    const dir = this.tmpAimDir.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    const origin = this.camera.position;
+    const team = this.lastSnapshot?.players.find((p) => p.id === this.localPlayerId)?.team;
+    const collision = this.mode === 'practice' ? this.sandbox : this.predictor;
+    if (!team || (this.mode === 'online' && !this.predictorReady)) return false;
     for (const ent of this.entities.values()) {
-      if (!ent.alive || ent.team === myTeam) continue;
+      if (!ent.alive || !ent.model.root.visible || ent.team === team) continue;
       const p = ent.model.root.position;
-      const dx = p.x - ox;
-      const dy = p.y + 1.0 - oy;
-      const dz = p.z - oz;
-      const dist = Math.hypot(dx, dy, dz);
-      if (dist > 90 || dist < 0.5) continue;
-      const proj = dx * dir.x + dy * dir.y + dz * dir.z;
-      if (proj <= 0) continue;
-      const perpSq = dist * dist - proj * proj;
-      if (perpSq < 0.42 * 0.42) return true;
+      const hit = playerHit(origin, dir, p.x, p.y, p.z, ent.crouch, WEAPONS[this.weapon].range);
+      if (hit && collision.canSee(origin, dir, hit.distance)) return true;
     }
     return false;
   }
 
   private clearEntities(): void {
-    for (const ent of this.entities.values()) this.scene.remove(ent.model.root);
+    this.audio.stopReload();
+    for (const ent of this.entities.values()) {
+      this.scene.remove(ent.model.root);
+      ent.model.dispose();
+    }
     this.entities.clear();
+    this.damageHits = [];
   }
 
   private updateAdaptiveQuality(frameMs: number, now: number): void {
-    // Ignore background-tab throttling and one-off stalls; they are not a
-    // signal about the real render cost.
-    if (document.hidden || frameMs > 200) return;
-    this.frameMsAvg += (Math.min(frameMs, 100) - this.frameMsAvg) * 0.05;
-    if (now - this.lastQualityCheckAt < 2000) return;
-    this.lastQualityCheckAt = now;
-
-    const maxRatio = Math.min(
-      window.devicePixelRatio,
-      this.touchMode ? 1.15 : 1.25
-    );
+    // Ignore background-tab throttling and giant stalls (tab switch etc.).
+    if (document.hidden || frameMs > 160) return;
     let next = this.renderPixelRatio;
-    if (this.frameMsAvg > 19.5 && next > 0.75) {
-      next = Math.max(0.75, next - 0.15);
-    } else if (this.frameMsAvg < 17.2 && next < maxRatio) {
-      next = Math.min(maxRatio, next + 0.1);
+    if (this.touchMode) {
+      const fighting = now - this.lastShotAt < 550 || now - this.lastConfirmedDamageAt < 650;
+      next = this.mobileResolution.sample(frameMs, next, fighting);
+    } else {
+      this.frameMsAvg += (Math.min(frameMs, 100) - this.frameMsAvg) * 0.05;
+      if (now - this.lastQualityCheckAt < 2000) return;
+      this.lastQualityCheckAt = now;
+      if (this.frameMsAvg > 19.5) next = Math.max(0.75, next - 0.15);
+      else if (this.frameMsAvg < 17.2) next = Math.min(window.devicePixelRatio, 1.25, next + 0.1);
     }
-    if (Math.abs(next - this.renderPixelRatio) < 0.01) return;
+    if (Math.abs(next - this.renderPixelRatio) < 0.005) return;
 
     this.renderPixelRatio = next;
     this.renderer.setPixelRatio(next);
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
   }
 
   private loop = (): void => {
     requestAnimationFrame(this.loop);
     const now = performance.now();
     const frameMs = now - this.lastFrameTime;
-    const dt = Math.min(0.05, frameMs / 1000);
+    const dt = Math.min(0.05, Math.max(0.001, frameMs / 1000));
     this.lastFrameTime = now;
     this.updateAdaptiveQuality(frameMs, now);
     this.elapsedMenu += dt;
 
-    const firingAuto = this.mouseFire || (this.touchMode && this.touchInput.fire);
-    if (this.mode !== 'menu' && firingAuto && WEAPONS[this.weapon].automatic) {
-      this.tryShoot();
-    }
-
     if (this.mode === 'practice') {
       const input = this.readInput();
       this.reloadQueued = false;
+      this.touchInput.jump = false;
       const snap = this.sandbox.step(
         input,
         dt,
@@ -692,15 +933,19 @@ export class GameEngine {
         (roundEnd) => {
           this.audio.playRoundEnd();
           this.hud.onRoundBanner(roundEnd);
-          setTimeout(() => {
-            if (this.mode === 'practice') {
-              const lobby = this.sandbox.startRound('You');
-              this.startPractice('You').then(() => {
-                // keep round counter from sandbox
-                void lobby;
-              });
+          const token = this.predictorToken;
+          let remaining = roundEnd.intermissionSeconds;
+          const timer = window.setInterval(() => {
+            if (this.mode !== 'practice' || this.predictorToken !== token) {
+              window.clearInterval(timer);
+              return;
             }
-          }, 3000);
+            if (--remaining === 0) {
+              window.clearInterval(timer);
+              this.spawnPractice(this.sandbox.startRound(this.practiceName));
+            }
+            this.hud.onPracticeCountdown(remaining);
+          }, 1000);
         }
       );
       this.applySnapshot(snap);
@@ -715,11 +960,19 @@ export class GameEngine {
       if (now - this.lastInputSentAt >= 16) {
         this.lastInputSentAt = now;
         this.netClient.sendInput(input);
+        this.touchInput.jump = false;
         this.reloadQueued = false;
       }
     }
 
-    for (const ent of this.entities.values()) ent.update(dt);
+    this.worldEnv.beginShadows();
+    for (const ent of this.entities.values()) {
+      const distant = ent.model.root.position.distanceToSquared(this.localEye) > 18 * 18;
+      ent.update(dt, this.touchMode && distant);
+      if (this.touchMode && ent.grounded && ent.alive && ent.model.root.visible) {
+        this.worldEnv.addShadow(ent.model.root.position, ent.crouch);
+      }
+    }
     this.map.update(dt);
     this.worldEnv.update(dt);
 
@@ -730,14 +983,30 @@ export class GameEngine {
       this.viewmodel.root.visible = this.localAlive;
       const ads = this.isAdsActive();
       let spectatingName: string | null = null;
+      let moveSpeed = 0;
       if (this.localAlive) {
         if (this.mode === 'online' && !this.predictorReady) {
           this.localEye.lerp(this.serverEye, 1 - Math.exp(-24 * dt));
         }
         const localSnap = this.lastSnapshot?.players.find((p) => p.id === this.localPlayerId);
-        const speed = localSnap ? Math.hypot(localSnap.vx, localSnap.vz) : 0;
-        this.camCtrl.updateFPS(this.localEye.x, this.localEye.y, this.localEye.z, ads, dt);
-        this.viewmodel.update(dt, speed, ads, this.localReloading);
+        moveSpeed = localSnap ? Math.hypot(localSnap.vx, localSnap.vz) : 0;
+        this.camCtrl.updateFPS(
+          this.localEye.x,
+          this.localEye.y,
+          this.localEye.z,
+          ads && !this.localReloading,
+          dt
+        );
+        this.updateTrigger(now, moveSpeed, localSnap?.weapon);
+        this.viewmodel.update(
+          dt,
+          moveSpeed,
+          ads,
+          this.localReloading,
+          this.camCtrl.yaw,
+          this.camCtrl.pitch,
+          localSnap?.vy ?? 0
+        );
       } else {
         const alive = Array.from(this.entities.values()).filter((e) => e.alive);
         if (alive.length > 0) {
@@ -749,46 +1018,49 @@ export class GameEngine {
 
       const snap = this.lastSnapshot;
       const cfg = WEAPONS[this.weapon];
-      const sprinting = (this.keys.has('ShiftLeft') || (this.touchMode && this.touchInput.sprint)) && !ads;
-      if (this.localAlive && now - this.lastAimCheckAt >= 66) {
+      const sprinting = moveSpeed > 6.4 && !ads && !this.isCrouching();
+      const crouching = this.isCrouching();
+      if (this.localAlive && now - this.lastAimCheckAt >= 30) {
         this.lastAimCheckAt = now;
-        if (this.mode === 'practice') {
-          const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion);
-          this.cachedAimingAtEnemy = this.sandbox.isAimingAtEnemy(
-            this.camera.position.x,
-            this.camera.position.y,
-            this.camera.position.z,
-            dir.x,
-            dir.y,
-            dir.z
-          );
-        } else if (this.mode === 'online') {
-          this.cachedAimingAtEnemy = this.checkOnlineAimAtEnemy();
-        }
+        this.cachedAimingAtEnemy = this.checkAimAtEnemy();
       } else if (!this.localAlive) {
         this.cachedAimingAtEnemy = false;
       }
       const aimingAtEnemy = this.cachedAimingAtEnemy;
-      this.hud.onHudUpdate({
-        hp: this.localHp,
-        weapon: this.weapon,
-        ammo: this.localAmmo,
-        magSize: cfg.magSize,
-        reloading: this.localReloading,
-        ads,
-        aimingAtEnemy,
-        spread: sprinting ? 22 : ads ? 4 : 11,
-        roundNumber: snap?.roundNumber ?? 1,
-        totalRounds: snap?.totalRounds ?? 3,
-        timeRemaining: snap?.roundTimeRemainingSec ?? 300,
-        scores: snap?.scores ?? { alpha: 0, bravo: 0 },
-        roundKills: snap?.roundKills ?? { alpha: 0, bravo: 0 },
-        lobbyId: this.localLobbyId,
-        alive: this.localAlive,
-        respawnRemainingSec: this.localRespawnSec,
-        spectatingName,
-        touchMode: this.touchMode
-      });
+      // Smooth dynamic crosshair spread responding to stance, movement, ADS, and firing bloom.
+      this.crosshairBloom *= Math.exp(-13 * dt);
+      const baseSpread = ads ? 3.5 : sprinting ? 17 : crouching ? 6 : 8.5;
+      const moveBonus = ads ? 0 : Math.min(7, moveSpeed * 0.65);
+      const targetSpread = baseSpread + moveBonus + this.crosshairBloom;
+      this.crosshairSpread += (targetSpread - this.crosshairSpread) * (1 - Math.exp(-18 * dt));
+
+      // DOM/HUD work is throttled on phones; WebGL keeps rendering every frame.
+      if (now - this.lastHudUpdateAt >= (this.touchMode ? 30 : 15)) {
+        this.lastHudUpdateAt = now;
+        this.hud.onHudUpdate({
+          hp: this.localHp,
+          weapon: this.weapon,
+          ammo: this.localAmmo,
+          reserveAmmo: this.localReserveAmmo,
+          magSize: cfg.magSize,
+          reloading: this.localReloading,
+          ads,
+          aimingAtEnemy,
+          spread: this.crosshairSpread,
+          roundNumber: snap?.roundNumber ?? 1,
+          totalRounds: snap?.totalRounds ?? 3,
+          timeRemaining: snap?.roundTimeRemainingSec ?? 300,
+          scores: snap?.scores ?? { alpha: 0, bravo: 0 },
+          roundKills: snap?.roundKills ?? { alpha: 0, bravo: 0 },
+          lobbyId: this.localLobbyId,
+          alive: this.localAlive,
+          respawnRemainingSec: this.localRespawnSec,
+          spectatingName,
+          touchMode: this.touchMode,
+          crouching: this.localAlive && crouching,
+          damageArcs: this.localAlive ? this.computeDamageArcs(now) : []
+        });
+      }
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -796,6 +1068,7 @@ export class GameEngine {
 
   public dispose(): void {
     this.cleanupListeners.forEach((fn) => fn());
+    this.clearEntities();
     this.renderer.dispose();
   }
 }

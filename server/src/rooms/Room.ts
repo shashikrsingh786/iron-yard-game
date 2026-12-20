@@ -47,10 +47,13 @@ export interface RoomPlayer {
   respawns: number;
   respawnAtMs: number | null;
   latestInput: PlayerInputPacket;
-  lastInputAt: number;
+  inputBudget: number;
 }
 
 const RECONNECT_RESPAWN_MS = 2000;
+// Allow two ticks of bunched packets while retaining the input rate limit.
+const INPUTS_PER_TICK = Math.max(1, Math.round(125 / SERVER_TICK_RATE));
+const MAX_INPUT_BURST = INPUTS_PER_TICK * 2;
 
 const DEFAULT_INPUT: PlayerInputPacket = {
   seq: 0,
@@ -160,7 +163,7 @@ export class Room {
       respawns: 0,
       respawnAtMs: null,
       latestInput: { ...DEFAULT_INPUT },
-      lastInputAt: Date.now()
+      inputBudget: MAX_INPUT_BURST
     };
     this.players.set(id, rp);
     this.broadcastRoomState();
@@ -232,7 +235,10 @@ export class Room {
       player.respawnAtMs = null;
       const phys = this.lobbyPhysics.get(player.lobbyId);
       const sim = phys?.players.get(playerId);
-      if (sim) sim.alive = false;
+      if (sim) {
+        sim.alive = false;
+        sim.collider.setEnabled(false);
+      }
 
       this.io.to(this.code).emit('match:player_left', {
         playerId: player.id,
@@ -373,7 +379,10 @@ export class Room {
           : bravoSpawns[bIdx++ % bravoSpawns.length];
         rp.latestInput = { ...DEFAULT_INPUT, yaw: sp.yaw };
         const sim = phys.addPlayer(rp.id, rp.team, sp.x, sp.y, sp.z, sp.yaw);
-        if (!rp.connected) sim.alive = false;
+        if (!rp.connected) {
+          sim.alive = false;
+          sim.collider.setEnabled(false);
+        }
       }
     }
 
@@ -386,23 +395,24 @@ export class Room {
 
   public applyInput(playerId: string, input: PlayerInputPacket): void {
     const p = this.players.get(playerId);
-    if (!p || this.phase !== 'playing') return;
-    const now = Date.now();
-    if (now - p.lastInputAt < 8) return;
-    p.lastInputAt = now;
+    if (!p || this.phase !== 'playing' || p.inputBudget <= 0) return;
+    p.inputBudget -= 1;
+    // Packets can arrive together after a network delay. Keep the newest
+    // direction and preserve short button presses until the next tick.
+    const pending = p.latestInput;
 
     p.latestInput = {
-      seq: input.seq,
+      seq: Number.isSafeInteger(input.seq) ? input.seq : 0,
       moveX: Math.max(-1, Math.min(1, Number(input.moveX) || 0)),
       moveZ: Math.max(-1, Math.min(1, Number(input.moveZ) || 0)),
       yaw: Number(input.yaw) || 0,
       pitch: Number(input.pitch) || 0,
-      jump: Boolean(input.jump),
+      jump: pending.jump || Boolean(input.jump),
       sprint: Boolean(input.sprint),
       crouch: Boolean(input.crouch),
       ads: Boolean(input.ads),
       weapon: input.weapon === 'sidearm' ? 'sidearm' : 'rifle',
-      reload: Boolean(input.reload)
+      reload: (pending.weapon === input.weapon && pending.reload) || Boolean(input.reload)
     };
   }
 
@@ -419,9 +429,13 @@ export class Room {
     const cfg = WEAPONS[weapon];
 
     if (sim.weapon !== weapon) return;
+    if (sim.reloadingUntil > nowMs) return;
+    if (sim.ammo[weapon] <= 0) return;
     if (nowMs - sim.lastShotAt < cfg.fireIntervalMs * 0.85) return;
 
     sim.lastShotAt = nowMs;
+    // A shot only counts once it passes the weapon, ammo and reload checks.
+    sim.ammo[weapon] -= 1;
 
     const eye = phys.getEyePosition(sim);
     const originDist = Math.hypot(shot.originX - eye.x, shot.originY - eye.y, shot.originZ - eye.z);
@@ -440,6 +454,7 @@ export class Room {
         victimSim.hp = Math.max(0, victimSim.hp - res.damage);
         if (victimSim.hp <= 0) {
           victimSim.alive = false;
+          victimSim.collider.setEnabled(false);
           eliminated = true;
           victimName = victimRp.name;
 
@@ -507,17 +522,21 @@ export class Room {
         const sim = phys.players.get(rp.id);
         if (!sim) continue;
 
+        rp.inputBudget = Math.min(MAX_INPUT_BURST, rp.inputBudget + INPUTS_PER_TICK);
         if (!sim.alive && rp.connected && rp.respawnAtMs !== null && nowMs >= rp.respawnAtMs) {
           rp.respawnAtMs = null;
           rp.respawns += 1;
           const spawns = rp.team === 'alpha' ? alphaSpawns : bravoSpawns;
           const sp = spawns[Math.floor(Math.random() * spawns.length)];
+          rp.latestInput = { ...DEFAULT_INPUT, yaw: sp.yaw };
           phys.respawnPlayer(sim, sp.x, sp.y, sp.z, sp.yaw);
           this.io.to(rp.socketId).emit('player:respawned');
         }
 
         if (sim.alive) {
           phys.applyPlayerInput(sim, rp.latestInput, SERVER_DT, nowMs);
+          rp.latestInput.jump = false;
+          rp.latestInput.reload = false;
         }
       }
       phys.step(SERVER_DT);
@@ -718,6 +737,8 @@ export class Room {
         players.push({
           id: rp.id,
           team: rp.team,
+          lastInputSeq: rp.latestInput.seq,
+          grounded: sim.grounded,
           x: Number(pos.x.toFixed(3)),
           y: Number(pos.y.toFixed(3)),
           z: Number(pos.z.toFixed(3)),
@@ -732,6 +753,7 @@ export class Room {
           weapon: sim.weapon,
           hp: sim.hp,
           ammo: sim.ammo[sim.weapon],
+          reserveAmmo: sim.reserve[sim.weapon],
           reloading: sim.reloadingUntil > 0 && nowMs < sim.reloadingUntil,
           alive: sim.alive,
           respawnRemainingSec,

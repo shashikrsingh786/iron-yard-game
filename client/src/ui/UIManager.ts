@@ -18,7 +18,18 @@ import { detectTouchDevice } from '../game/device.js';
 import { buildInviteLink, copyTextToClipboard, extractRoomCode } from './invite.js';
 import { TouchControls } from './TouchControls.js';
 
-export type ScreenName = 'menu' | 'settings' | 'lobby' | 'hud' | 'intermission' | 'match_end';
+export type ScreenName = 'loading' | 'menu' | 'settings' | 'lobby' | 'hud' | 'intermission' | 'match_end';
+
+export interface DamageArcData {
+  /** Clockwise angle in degrees relative to camera forward (0 = front/top, 90 = right, 180 = behind). */
+  angleDeg: number;
+  /** 0..1 remaining opacity. */
+  alpha: number;
+  /** 0..1 normalized hit severity (scales thickness & arc span). */
+  intensity: number;
+  /** Brighter crimson flash with white core on headshot. */
+  headshot: boolean;
+}
 
 export interface UIInitOptions {
   playerName?: string;
@@ -55,6 +66,7 @@ interface KillFeedItem {
 
 export class UIManager {
   private root: HTMLElement;
+  private settingsFromMatch = false;
   private screen: ScreenName = 'menu';
   public playerName = 'Operator';
   public errorMsg = '';
@@ -75,8 +87,58 @@ export class UIManager {
   private killFeed: KillFeedItem[] = [];
   private lastFeedHtml = '';
   private lastRespawnHtml = '';
+  private lastDmgArcsKey = '';
   private hitMarkerTimeout: number | null = null;
   private dmgTimeout: number | null = null;
+
+  // Cached HUD element references and last-written values to avoid per-frame DOM queries/reflows.
+  private hudEls: {
+    sAlpha: Element | null;
+    sBravo: Element | null;
+    rkAlpha: Element | null;
+    rkBravo: Element | null;
+    round: Element | null;
+    timer: Element | null;
+    hpVal: Element | null;
+    hpFill: HTMLElement | null;
+    wepName: Element | null;
+    ammoVal: Element | null;
+    ammoWrap: HTMLElement | null;
+    ammoReserve: Element | null;
+    ammoStatus: HTMLElement | null;
+    specEl: HTMLElement | null;
+    lockEl: HTMLElement | null;
+    feedEl: Element | null;
+    dmgArcs: HTMLElement | null;
+    crouchEl: HTMLElement | null;
+    hitmarker: HTMLElement | null;
+    damageVig: HTMLElement | null;
+    tcReload: Element | null;
+    chRoot: HTMLElement | null;
+    chTop: HTMLElement | null;
+    chBot: HTMLElement | null;
+    chLeft: HTMLElement | null;
+    chRight: HTMLElement | null;
+  } | null = null;
+  private hudCache = {
+    sAlpha: '',
+    sBravo: '',
+    rkAlpha: '',
+    rkBravo: '',
+    round: '',
+    timer: '',
+    hp: -1,
+    hpLow: false,
+    wep: '',
+    ammo: -1,
+    reserve: -1,
+    spread: -1,
+    alive: true,
+    onEnemy: false,
+    ads: false,
+    crouching: false,
+    locked: false
+  };
 
   constructor(
     rootEl: HTMLElement,
@@ -126,6 +188,7 @@ export class UIManager {
   }
 
   public setScreen(screen: ScreenName): void {
+    this.settingsFromMatch = screen === 'settings' && this.screen === 'hud';
     this.screen = screen;
     this.paused = false;
     this.errorMsg = '';
@@ -143,7 +206,8 @@ export class UIManager {
     this.localPlayerId = localId;
     this.inviteCode = null;
     this.joinDraft = '';
-    if (this.screen !== 'hud' && this.screen !== 'intermission' && this.screen !== 'match_end') {
+    if (this.screen === 'hud' || this.screen === 'loading' || this.settingsFromMatch) return;
+    if (this.screen !== 'intermission' && this.screen !== 'match_end') {
       this.screen = 'lobby';
     }
     this.render();
@@ -151,6 +215,7 @@ export class UIManager {
 
   public showIntermission(payload: IntermissionPayload): void {
     this.intermission = payload;
+    this.settingsFromMatch = false;
     this.screen = 'intermission';
     this.paused = false;
     this.render();
@@ -165,6 +230,7 @@ export class UIManager {
 
   public showMatchEnd(payload: MatchEndPayload): void {
     this.matchEnd = payload;
+    this.settingsFromMatch = false;
     this.screen = 'match_end';
     this.paused = false;
     this.render();
@@ -202,7 +268,7 @@ export class UIManager {
   }
 
   private renderKillFeedDom(): void {
-    const feedEl = this.root.querySelector('#hud-feed');
+    const feedEl = this.hudEls?.feedEl ?? this.root.querySelector('#hud-feed');
     if (!feedEl) return;
     const now = Date.now();
     this.killFeed = this.killFeed.filter((k) => k.expiresAt > now);
@@ -214,20 +280,21 @@ export class UIManager {
   }
 
   public triggerHitMarker(headshot: boolean): void {
-    const el = this.root.querySelector('#hud-hitmarker') as HTMLElement | null;
+    const el = this.hudEls?.hitmarker ?? (this.root.querySelector('#hud-hitmarker') as HTMLElement | null);
     if (!el) return;
-    el.style.opacity = '1';
-    el.querySelectorAll('span').forEach((s) => {
-      (s as HTMLElement).style.background = headshot ? '#ef4444' : '#ffffff';
-    });
+    el.classList.toggle('headshot', headshot);
+    el.classList.remove('show');
+    // Restart scale pop animation only on hit event (rare, never per frame).
+    void el.offsetWidth;
+    el.classList.add('show');
     if (this.hitMarkerTimeout) window.clearTimeout(this.hitMarkerTimeout);
     this.hitMarkerTimeout = window.setTimeout(() => {
-      el.style.opacity = '0';
-    }, 110);
+      el.classList.remove('show');
+    }, headshot ? 150 : 105);
   }
 
   public triggerTakeDamage(): void {
-    const el = this.root.querySelector('#hud-damage') as HTMLElement | null;
+    const el = this.hudEls?.damageVig ?? (this.root.querySelector('#hud-damage') as HTMLElement | null);
     if (!el) return;
     el.style.opacity = '1';
     if (this.dmgTimeout) window.clearTimeout(this.dmgTimeout);
@@ -246,6 +313,7 @@ export class UIManager {
     hp: number;
     weapon: WeaponId;
     ammo: number;
+    reserveAmmo: number;
     magSize: number;
     reloading: boolean;
     ads: boolean;
@@ -261,6 +329,8 @@ export class UIManager {
     respawnRemainingSec: number;
     spectatingName: string | null;
     touchMode?: boolean;
+    crouching?: boolean;
+    damageArcs?: DamageArcData[];
   }): void {
     if (this.screen !== 'hud') return;
     if (typeof data.touchMode === 'boolean' && data.touchMode !== this.touchMode) {
@@ -268,41 +338,75 @@ export class UIManager {
     }
     this.touchControls.setAlive(data.alive);
 
-    const sAlpha = this.root.querySelector('#hud-score-alpha');
-    const sBravo = this.root.querySelector('#hud-score-bravo');
-    const rkAlpha = this.root.querySelector('#hud-rk-alpha');
-    const rkBravo = this.root.querySelector('#hud-rk-bravo');
-    const roundEl = this.root.querySelector('#hud-round');
-    const timerEl = this.root.querySelector('#hud-timer');
-    const hpVal = this.root.querySelector('#hud-hp');
-    const hpFill = this.root.querySelector('#hud-hp-fill') as HTMLElement | null;
-    const wepName = this.root.querySelector('#hud-weapon');
-    const ammoVal = this.root.querySelector('#hud-ammo');
-    const specEl = this.root.querySelector('#hud-respawn') as HTMLElement | null;
-    const lockEl = this.root.querySelector('#hud-lock-prompt') as HTMLElement | null;
+    const els = this.hudEls;
+    if (!els) return;
+    const c = this.hudCache;
 
-    if (sAlpha) sAlpha.textContent = String(data.scores.alpha);
-    if (sBravo) sBravo.textContent = String(data.scores.bravo);
-    if (rkAlpha) rkAlpha.textContent = `${this.getTeamName('alpha')} (${data.roundKills.alpha}K)`;
-    if (rkBravo) rkBravo.textContent = `(${data.roundKills.bravo}K) ${this.getTeamName('bravo')}`;
-    if (roundEl) roundEl.textContent = `R${data.roundNumber}/${data.totalRounds} · ${data.lobbyId.toUpperCase()}`;
-    if (timerEl) {
-      const m = Math.floor(data.timeRemaining / 60);
-      const s = Math.floor(data.timeRemaining % 60);
-      timerEl.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+    const sA = String(data.scores.alpha);
+    if (els.sAlpha && sA !== c.sAlpha) { c.sAlpha = sA; els.sAlpha.textContent = sA; }
+    const sB = String(data.scores.bravo);
+    if (els.sBravo && sB !== c.sBravo) { c.sBravo = sB; els.sBravo.textContent = sB; }
+    const rkA = this.touchMode ? `${data.roundKills.alpha}K` : `${this.getTeamName('alpha')} (${data.roundKills.alpha}K)`;
+    if (els.rkAlpha && rkA !== c.rkAlpha) { c.rkAlpha = rkA; els.rkAlpha.textContent = rkA; }
+    const rkB = this.touchMode ? `${data.roundKills.bravo}K` : `(${data.roundKills.bravo}K) ${this.getTeamName('bravo')}`;
+    if (els.rkBravo && rkB !== c.rkBravo) { c.rkBravo = rkB; els.rkBravo.textContent = rkB; }
+    const rnd = `R${data.roundNumber}/${data.totalRounds}` + (this.touchMode ? '' : ` · ${data.lobbyId.toUpperCase()}`);
+    if (els.round && rnd !== c.round) { c.round = rnd; els.round.textContent = rnd; }
+    const m = Math.floor(data.timeRemaining / 60);
+    const s = Math.floor(data.timeRemaining % 60);
+    const tStr = `${m}:${s.toString().padStart(2, '0')}`;
+    if (els.timer && tStr !== c.timer) { c.timer = tStr; els.timer.textContent = tStr; }
+
+    if (data.hp !== c.hp) {
+      c.hp = data.hp;
+      if (els.hpVal) els.hpVal.textContent = `${data.hp}`;
+      if (els.hpFill) {
+        const pct = Math.max(0, Math.min(100, (data.hp / MAX_PLAYER_HP) * 100));
+        els.hpFill.style.width = `${pct}%`;
+        const isLow = pct <= 35;
+        if (isLow !== c.hpLow) {
+          c.hpLow = isLow;
+          els.hpFill.style.background = isLow ? '#ef4444' : '#22c55e';
+        }
+      }
     }
-    if (hpVal) hpVal.textContent = `${data.hp}`;
-    if (hpFill) {
-      const pct = Math.max(0, Math.min(100, (data.hp / MAX_PLAYER_HP) * 100));
-      hpFill.style.width = `${pct}%`;
-      hpFill.style.background = pct > 35 ? '#22c55e' : '#ef4444';
+
+    const wepText = WEAPONS[data.weapon].name + (this.touchMode ? '' : ' [1/2]');
+    if (els.wepName && wepText !== c.wep) { c.wep = wepText; els.wepName.textContent = wepText; }
+
+    if (data.ammo !== c.ammo || data.reserveAmmo !== c.reserve) {
+      c.ammo = data.ammo;
+      c.reserve = data.reserveAmmo;
+      if (els.ammoVal) els.ammoVal.textContent = String(data.ammo);
+      if (els.ammoReserve) els.ammoReserve.textContent = String(data.reserveAmmo);
+      if (els.ammoWrap) {
+        const low = data.ammo > 0 && data.ammo <= Math.max(3, Math.ceil(data.magSize * 0.2));
+        if (this.touchMode && els.tcReload) {
+          els.tcReload.classList.toggle('low', !data.reloading && (low || data.ammo === 0));
+        }
+        els.ammoWrap.classList.toggle('low', low);
+        els.ammoWrap.classList.toggle('empty', data.ammo === 0);
+      }
     }
-    if (wepName) wepName.textContent = `${WEAPONS[data.weapon].name} [1/2]`;
-    if (ammoVal) {
-      ammoVal.textContent = '∞ UNLIMITED';
+    if (this.touchMode && els.tcReload) {
+      els.tcReload.classList.toggle('reloading', data.reloading);
     }
-    if (specEl) {
-      specEl.style.display = !data.alive ? 'flex' : 'none';
+
+    if (els.ammoStatus) {
+      let status = '';
+      if (data.reloading) status = 'RELOADING…';
+      else if (data.ammo === 0 && data.reserveAmmo === 0) status = 'OUT OF AMMO';
+      else if (data.ammo === 0) status = 'RELOAD';
+      else if (data.ammo <= Math.max(3, Math.ceil(data.magSize * 0.2))) status = 'LOW AMMO';
+      if (els.ammoStatus.textContent !== status) els.ammoStatus.textContent = status;
+      els.ammoStatus.classList.toggle('danger', status === 'OUT OF AMMO' || status === 'LOW AMMO');
+      els.ammoStatus.classList.toggle('reloading', data.reloading);
+    }
+
+    if (els.specEl) {
+      if (data.alive !== c.alive) {
+        els.specEl.style.display = !data.alive ? 'flex' : 'none';
+      }
       if (!data.alive) {
         const secText = data.respawnRemainingSec > 0 ? `${data.respawnRemainingSec.toFixed(1)}s` : 'NOW';
         const nextHtml = `
@@ -317,58 +421,142 @@ export class UIManager {
         `;
         if (nextHtml !== this.lastRespawnHtml) {
           this.lastRespawnHtml = nextHtml;
-          specEl.innerHTML = nextHtml;
+          els.specEl.innerHTML = nextHtml;
         }
       } else {
         this.lastRespawnHtml = '';
       }
     }
-    if (lockEl) {
-      lockEl.style.display =
-        !this.touchMode && data.alive && !document.pointerLockElement ? 'block' : 'none';
+
+    const showLock = !this.touchMode && data.alive && !document.pointerLockElement;
+    if (els.lockEl && showLock !== c.locked) {
+      c.locked = showLock;
+      els.lockEl.style.display = showLock ? 'block' : 'none';
     }
 
-    // Expire old kill feed items after 2.5s
     this.renderKillFeedDom();
+    this.renderDamageArcs(data.alive ? (data.damageArcs ?? []) : []);
 
-    const chRoot = this.root.querySelector('#hud-crosshair') as HTMLElement | null;
-    if (chRoot) {
-      chRoot.style.display = data.alive ? '' : 'none';
-      chRoot.classList.toggle('on-enemy', data.aimingAtEnemy);
+    const isCrouched = Boolean(data.alive && data.crouching);
+    if (els.crouchEl && isCrouched !== c.crouching) {
+      c.crouching = isCrouched;
+      els.crouchEl.classList.toggle('active', isCrouched);
     }
-    const top = this.root.querySelector('#ch-top') as HTMLElement | null;
-    const bot = this.root.querySelector('#ch-bot') as HTMLElement | null;
-    const left = this.root.querySelector('#ch-left') as HTMLElement | null;
-    const right = this.root.querySelector('#ch-right') as HTMLElement | null;
-    if (top && bot && left && right) {
-      const g = data.aimingAtEnemy ? Math.max(3, data.spread - 2) : data.spread;
-      top.style.transform = `translate(-50%, calc(-100% - ${g}px))`;
-      bot.style.transform = `translate(-50%, ${g}px)`;
-      left.style.transform = `translate(calc(-100% - ${g}px), -50%)`;
-      right.style.transform = `translate(${g}px, -50%)`;
+
+    if (els.chRoot) {
+      if (data.alive !== c.alive) {
+        c.alive = data.alive;
+        els.chRoot.style.display = data.alive ? '' : 'none';
+      }
+      if (data.aimingAtEnemy !== c.onEnemy) {
+        c.onEnemy = data.aimingAtEnemy;
+        els.chRoot.classList.toggle('on-enemy', data.aimingAtEnemy);
+      }
+      if (data.ads !== c.ads) {
+        c.ads = data.ads;
+        els.chRoot.classList.toggle('ads', data.ads);
+      }
     }
+    if (els.chTop && els.chBot && els.chLeft && els.chRight) {
+      const spread = this.touchMode ? data.spread * 0.72 : data.spread;
+      const g = Math.max(3, Math.round((spread - (data.aimingAtEnemy ? 1.5 : 0)) * 2) / 2);
+      if (g !== c.spread) {
+        c.spread = g;
+        els.chTop.style.transform = `translate3d(-50%, calc(-100% - ${g}px), 0)`;
+        els.chBot.style.transform = `translate3d(-50%, ${g}px, 0)`;
+        els.chLeft.style.transform = `translate3d(calc(-100% - ${g}px), -50%, 0)`;
+        els.chRight.style.transform = `translate3d(${g}px, -50%, 0)`;
+      }
+    }
+  }
+
+  private renderDamageArcs(arcs: DamageArcData[]): void {
+    const container = this.hudEls?.dmgArcs;
+    if (!container) return;
+    if (arcs.length === 0) {
+      if (this.lastDmgArcsKey !== '') {
+        this.lastDmgArcsKey = '';
+        container.innerHTML = '';
+      }
+      return;
+    }
+
+    const key = arcs
+      .map(
+        (a) =>
+          `${Math.round(a.angleDeg * 2)},${Math.round(a.alpha * 100)},${Math.round(a.intensity * 100)},${a.headshot ? 1 : 0}`
+      )
+      .join('|');
+    if (key === this.lastDmgArcsKey) return;
+    this.lastDmgArcsKey = key;
+
+    const cx = 120;
+    const cy = 120;
+    const r = 90;
+
+    container.innerHTML = arcs
+      .map((a) => {
+        const halfSpanDeg = 18 + a.intensity * 13;
+        const rad = (halfSpanDeg * Math.PI) / 180;
+        const x1 = cx - Math.sin(rad) * r;
+        const y1 = cy - Math.cos(rad) * r;
+        const x2 = cx + Math.sin(rad) * r;
+        const y2 = cy - Math.cos(rad) * r;
+        const outerR = r + 3 + a.intensity * 4.5;
+        const innerR = r - (1.5 + a.intensity * 3);
+        const ox1 = cx - Math.sin(rad) * outerR;
+        const oy1 = cy - Math.cos(rad) * outerR;
+        const ox2 = cx + Math.sin(rad) * outerR;
+        const oy2 = cy - Math.cos(rad) * outerR;
+        const midX = cx;
+        const midOuterY = cy - outerR;
+        const midInnerY = cy - innerR;
+        // Tapered crescent arc pointing straight up (12 o'clock) before rotation.
+        const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${((ox1 + midX) / 2).toFixed(1)} ${((oy1 + midOuterY) / 2 - 2).toFixed(1)} ${midX} ${midOuterY.toFixed(1)} Q ${((ox2 + midX) / 2).toFixed(1)} ${((oy2 + midOuterY) / 2 - 2).toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)} Q ${((x2 + midX) / 2).toFixed(1)} ${((y2 + midInnerY) / 2 + 1).toFixed(1)} ${midX} ${midInnerY.toFixed(1)} Q ${((x1 + midX) / 2).toFixed(1)} ${((y1 + midInnerY) / 2 + 1).toFixed(1)} ${x1.toFixed(1)} ${y1.toFixed(1)} Z`;
+        const fill = a.headshot ? '#ff1744' : '#ff2e38';
+        const corePath = a.headshot
+          ? `<path d="M ${(cx - Math.sin(rad * 0.65) * r).toFixed(1)} ${(cy - Math.cos(rad * 0.65) * r).toFixed(1)} A ${r} ${r} 0 0 1 ${(cx + Math.sin(rad * 0.65) * r).toFixed(1)} ${(cy - Math.cos(rad * 0.65) * r).toFixed(1)}" fill="none" stroke="rgba(255,245,245,0.9)" stroke-width="2" stroke-linecap="round" />`
+          : '';
+        return `<svg class="dmg-arc-layer${a.headshot ? ' headshot' : ''}" viewBox="0 0 240 240" style="transform:rotate(${a.angleDeg.toFixed(1)}deg);opacity:${a.alpha.toFixed(3)}">
+          <path d="${d}" fill="${fill}" />
+          ${corePath}
+        </svg>`;
+      })
+      .join('');
+  }
+
+  public finishLoading(): void {
+    if (this.screen === 'loading') this.setScreen('hud');
   }
 
   public render(): void {
     if (this.screen !== 'hud') {
       this.touchControls.unmount();
+      this.hudEls = null;
+    }
+    if (this.screen === 'loading') {
+      this.root.innerHTML = '<div class="backdrop match-loading" role="status">Loading Iron Yard…</div>';
+      return;
     }
 
     if (this.screen === 'hud') {
+      this.lastFeedHtml = '';
+      this.lastDmgArcsKey = '';
       this.root.innerHTML = `
         <div class="damage-vignette" id="hud-damage"></div>
+        <div class="dmg-arcs" id="hud-dmg-arcs" aria-hidden="true"></div>
         <div class="hud-top-bar tabular">
           <div class="score-block" style="color:${TEAMS.alpha.hex}">
             <span>${TEAMS.alpha.badge}</span>
             <span id="hud-score-alpha">0</span>
-            <span class="alive-pips" id="hud-rk-alpha">${this.getTeamName('alpha')} (0K)</span>
+            <span class="alive-pips" id="hud-rk-alpha">${this.touchMode ? '0K' : this.escapeAttr(this.getTeamName('alpha')) + ' (0K)'}</span>
           </div>
           <div class="round-center">
             <div class="round-timer" id="hud-timer">5:00</div>
             <div class="round-sub" id="hud-round">R1/3 · LOBBY-1</div>
           </div>
           <div class="score-block" style="color:${TEAMS.bravo.hex}">
-            <span class="alive-pips" id="hud-rk-bravo">(0K) ${this.getTeamName('bravo')}</span>
+            <span class="alive-pips" id="hud-rk-bravo">${this.touchMode ? '0K' : '(0K) ' + this.escapeAttr(this.getTeamName('bravo'))}</span>
             <span id="hud-score-bravo">0</span>
             <span>${TEAMS.bravo.badge}</span>
           </div>
@@ -378,29 +566,40 @@ export class UIManager {
         <div class="respawn-panel" id="hud-respawn" style="display:none;"></div>
 
         <div class="crosshair" id="hud-crosshair">
-          <div class="ch-arm" id="ch-top" style="width:2px;height:9px;left:50%;top:50%;"></div>
-          <div class="ch-arm" id="ch-bot" style="width:2px;height:9px;left:50%;top:50%;"></div>
-          <div class="ch-arm" id="ch-left" style="width:9px;height:2px;left:50%;top:50%;"></div>
-          <div class="ch-arm" id="ch-right" style="width:9px;height:2px;left:50%;top:50%;"></div>
+          <div class="ch-dot"></div>
+          <div class="ch-arm" id="ch-top" style="width:2px;height:8px;"></div>
+          <div class="ch-arm" id="ch-bot" style="width:2px;height:8px;"></div>
+          <div class="ch-arm" id="ch-left" style="width:8px;height:2px;"></div>
+          <div class="ch-arm" id="ch-right" style="width:8px;height:2px;"></div>
         </div>
         <div class="hitmarker" id="hud-hitmarker">
-          <span style="position:absolute;left:10px;top:0;width:2px;height:6px;background:#fff;"></span>
-          <span style="position:absolute;left:10px;bottom:0;width:2px;height:6px;background:#fff;"></span>
-          <span style="position:absolute;top:10px;left:0;width:6px;height:2px;background:#fff;"></span>
-          <span style="position:absolute;top:10px;right:0;width:6px;height:2px;background:#fff;"></span>
+          <span style="left:12px;top:0;width:2px;height:8px;"></span>
+          <span style="left:12px;bottom:0;width:2px;height:8px;"></span>
+          <span style="top:12px;left:0;width:8px;height:2px;"></span>
+          <span style="top:12px;right:0;width:8px;height:2px;"></span>
         </div>
 
-        <div class="lock-prompt" id="hud-lock-prompt">Click arena to lock mouse · WASD Move · LMB Fire · RMB ADS · 1/2 Swap · Ctrl Crouch</div>
+        <div class="lock-prompt" id="hud-lock-prompt">Click arena to lock mouse · WASD Move · Ctrl Crouch Toggle (works while firing) · LMB Fire · RMB ADS · R Reload · 1/2 Swap</div>
 
         <div class="hud-bottom-left tabular">
+          <div class="crouch-indicator" id="hud-crouch-indicator" aria-live="polite" aria-label="Crouched stance">
+            <svg class="crouch-icon" viewBox="0 0 32 32" aria-hidden="true">
+              <circle cx="20.5" cy="7" r="3" fill="currentColor"/>
+              <path d="M16.5 11.5 9.5 18l9.5 1.2L22 27" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M9.5 18 6 26.5h7.5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M16.5 11.5 22 14.5h6" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="crouch-label">CROUCH</span>
+          </div>
           <div class="label" style="margin-bottom:2px;">Health</div>
           <div class="hp-value" id="hud-hp">${MAX_PLAYER_HP}</div>
           <div class="hp-track"><div class="hp-fill" id="hud-hp-fill" style="width:100%"></div></div>
         </div>
 
         <div class="hud-bottom-right tabular">
-          <div class="label" id="hud-weapon" style="margin-bottom:2px;">VX-14 Carbine [1/2]</div>
-          <div class="ammo-value" id="hud-ammo">∞ UNLIMITED</div>
+          <div class="label" id="hud-weapon" style="margin-bottom:2px;">${WEAPONS.rifle.name} [1/2]</div>
+          <div class="ammo-value" id="hud-ammo-wrap"><span id="hud-ammo">${WEAPONS.rifle.magSize}</span><span class="ammo-sep">/</span><span class="ammo-reserve" id="hud-ammo-reserve">${WEAPONS.rifle.reserveAmmo}</span></div>
+          <div class="ammo-status" id="hud-ammo-status" aria-live="polite"></div>
         </div>
 
         ${
@@ -423,6 +622,54 @@ export class UIManager {
       this.root.querySelector('#btn-exit-match')?.addEventListener('click', () => this.actions.onExitMatch());
       this.touchControls.mount(this.root);
       this.touchControls.setVisible(this.touchMode && !this.paused);
+      // Cache all HUD element references once per HUD render.
+      this.hudEls = {
+        sAlpha: this.root.querySelector('#hud-score-alpha'),
+        sBravo: this.root.querySelector('#hud-score-bravo'),
+        rkAlpha: this.root.querySelector('#hud-rk-alpha'),
+        rkBravo: this.root.querySelector('#hud-rk-bravo'),
+        round: this.root.querySelector('#hud-round'),
+        timer: this.root.querySelector('#hud-timer'),
+        hpVal: this.root.querySelector('#hud-hp'),
+        hpFill: this.root.querySelector('#hud-hp-fill') as HTMLElement | null,
+        wepName: this.root.querySelector('#hud-weapon'),
+        ammoVal: this.root.querySelector('#hud-ammo'),
+        ammoWrap: this.root.querySelector('#hud-ammo-wrap') as HTMLElement | null,
+        ammoReserve: this.root.querySelector('#hud-ammo-reserve'),
+        ammoStatus: this.root.querySelector('#hud-ammo-status') as HTMLElement | null,
+        specEl: this.root.querySelector('#hud-respawn') as HTMLElement | null,
+        lockEl: this.root.querySelector('#hud-lock-prompt') as HTMLElement | null,
+        feedEl: this.root.querySelector('#hud-feed'),
+        dmgArcs: this.root.querySelector('#hud-dmg-arcs') as HTMLElement | null,
+        crouchEl: this.root.querySelector('#hud-crouch-indicator') as HTMLElement | null,
+        hitmarker: this.root.querySelector('#hud-hitmarker') as HTMLElement | null,
+        damageVig: this.root.querySelector('#hud-damage') as HTMLElement | null,
+        tcReload: this.root.querySelector('#tc-reload'),
+        chRoot: this.root.querySelector('#hud-crosshair') as HTMLElement | null,
+        chTop: this.root.querySelector('#ch-top') as HTMLElement | null,
+        chBot: this.root.querySelector('#ch-bot') as HTMLElement | null,
+        chLeft: this.root.querySelector('#ch-left') as HTMLElement | null,
+        chRight: this.root.querySelector('#ch-right') as HTMLElement | null
+      };
+      this.hudCache = {
+        sAlpha: '',
+        sBravo: '',
+        rkAlpha: '',
+        rkBravo: '',
+        round: '',
+        timer: '',
+        hp: -1,
+        hpLow: false,
+        wep: '',
+        ammo: -1,
+        reserve: -1,
+        spread: -1,
+        alive: true,
+        onEnemy: false,
+        ads: false,
+        crouching: false,
+        locked: false
+      };
       return;
     }
 
@@ -523,8 +770,8 @@ export class UIManager {
             <div style="font-size:0.82rem;color:var(--text-muted);margin-bottom:16px;line-height:1.5;">
               ${
                 this.touchMode
-                  ? 'Left Stick Move (Push Edge to Sprint) · Drag Right to Aim · Buttons: Fire, Aim, Jump, Crouch, Reload & Swap'
-                  : 'WASD Move · Shift Sprint · Ctrl Crouch · Space Jump · LMB Fire · RMB Aim · R Reload · 1/2 Swap Weapon'
+                  ? 'Push forward to sprint · Drag the right fire button to track · Tap the scope to aim'
+                  : 'WASD Move · Shift Sprint · Ctrl Crouch Toggle (works while firing) · Space Jump · LMB Fire · RMB Aim · R Reload · 1/2 Swap Weapon'
               }
             </div>
             <button class="btn btn-primary" id="btn-back" style="width:100%;">Done</button>
@@ -547,7 +794,7 @@ export class UIManager {
         this.render();
       });
       this.root.querySelector('#btn-back')?.addEventListener('click', () =>
-        this.setScreen(this.roomState ? 'lobby' : 'menu')
+        this.setScreen(this.settingsFromMatch ? 'hud' : this.roomState ? 'lobby' : 'menu')
       );
       return;
     }
